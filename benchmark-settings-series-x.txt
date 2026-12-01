@@ -1,0 +1,8 @@
+# Series X profile: the settings that differ from benchmark-settings.txt. run-benchmark.cmd applies these on top of
+# that file when its second argument is series-x. The Series X console profile has a larger write-combined memory
+# arena, so the arena size, its window and the read-back ranges inside it change; everything else is the same.
+# The shared card memory setting in benchmark-settings.txt already names both profiles' sections
+# (section+297 for Series S, section+710 for Series X).
+VICTORY_WC_ARENA_MB=2199
+VICTORY_WC_ARENA_WINDOW=0x22210000,0x6600000
+VICTORY_DEMAND_READBACK=wc+0x22210000,0x5a00000,0,0x5a00000@2048|wc+0x27c10000,0xc042c0,0,0xc00000@2048
