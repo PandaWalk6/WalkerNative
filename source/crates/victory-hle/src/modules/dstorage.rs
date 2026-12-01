@@ -1544,9 +1544,13 @@ fn execute_inner(request: &Request) -> Result<(), HRESULT> {
         source
     };
     into_destination(request, size, |out| match tables {
-        Some(tables) => bcpack::decode(bc, &source, out, tables)
-            .map(|()| out.len())
-            .map_err(|e| fail(INVALID_DATA, &e.to_string())),
+        Some(tables) => {
+            let done = bcpack::decode(bc, &source, out, tables);
+            if bcpack_check_due() {
+                bcpack_check(bc, &source, out, tables);
+            }
+            done.map(|()| out.len()).map_err(|e| fail(INVALID_DATA, &e.to_string()))
+        }
         None => inflate(&source, out).map_err(|hr| fail(hr, "zlib")),
     })?;
     tracing::trace!(
@@ -1619,6 +1623,148 @@ fn bcpack_tables() -> Result<&'static Tables, HRESULT> {
         Err(_) => {
             tracing::debug!("dstorage: BCPack request failed: no tables");
             Err(E_NOTIMPL)
+        }
+    }
+}
+
+/// (K3) `VICTORY_BCPACK_CHECK=<requests>[@<frame>]`: the first `requests`
+/// BCPack requests (none once the title has begun frame `frame`) are decoded
+/// again with each of `bcpack::Reading::ALL` and compared with what the title
+/// was given. Totals per reading every 200 requests and at most 5 s apart,
+/// the first 12 requests the readings disagree on one by one. Read once; off
+/// unset. Costs four more decodes per checked request (picture runs only).
+fn bcpack_check_due() -> bool {
+    static LIMIT: OnceLock<Option<(u64, u64)>> = OnceLock::new();
+    let Some((requests, frame)) = *LIMIT.get_or_init(|| {
+        let spec = std::env::var("VICTORY_BCPACK_CHECK").ok()?;
+        let (n, f) = spec.trim().split_once('@').unwrap_or((spec.trim(), ""));
+        let n = n.trim().parse::<u64>().ok().filter(|&n| n > 0)?;
+        let f = f.trim().parse::<u64>().unwrap_or(u64::MAX);
+        tracing::info!(requests = n, before_frame = f, "dstorage: BCPack requests decoded every way and compared (VICTORY_BCPACK_CHECK)");
+        Some((n, f))
+    }) else {
+        return false;
+    };
+    victory_gpu::frame::current() < frame && BCPACK_CHECKED.fetch_add(1, Ordering::Relaxed) < requests
+}
+
+static BCPACK_CHECKED: AtomicU64 = AtomicU64::new(0);
+
+/// (K3) One reading's totals over the checked requests.
+#[derive(Clone, Copy, Default)]
+struct ReadingTotals {
+    failed: u64,
+    differing_requests: u64,
+    differing_blocks: u64,
+    /// Requests whose input the lanes took to the last byte, and the bytes
+    /// left untaken over all requests.
+    all_taken: u64,
+    left_bytes: u64,
+    bc7_dictionary_blocks: u64,
+    bc7_dictionary_bad_anchors: u64,
+    bc7_other_blocks: u64,
+    bc7_other_bad_anchors: u64,
+}
+
+#[derive(Default)]
+struct CheckTotals {
+    requests: u64,
+    blocks: u64,
+    by_format: [u64; 8],
+    disagreeing: u64,
+    readings: [ReadingTotals; 4],
+}
+
+/// (K3) See `bcpack_check_due`.
+fn bcpack_check(bc: u8, source: &[u8], out: &[u8], tables: &Tables) {
+    const NAMES: [&str; 4] = ["dict-second (old)", "dict-second+lanes-stop", "dict-first (default)", "dict-first+lanes-stop (VIcious)"];
+    static TOTALS: Mutex<CheckTotals> = Mutex::new(CheckTotals {
+        requests: 0,
+        blocks: 0,
+        by_format: [0; 8],
+        disagreeing: 0,
+        readings: [ReadingTotals {
+            failed: 0,
+            differing_requests: 0,
+            differing_blocks: 0,
+            all_taken: 0,
+            left_bytes: 0,
+            bc7_dictionary_blocks: 0,
+            bc7_dictionary_bad_anchors: 0,
+            bc7_other_blocks: 0,
+            bc7_other_bad_anchors: 0,
+        }; 4],
+    });
+    let outcomes = bcpack::try_readings(bc, source, out, tables);
+    let block = if matches!(bc, 1 | 4) { 8 } else { 16 };
+    let disagree = outcomes.iter().any(|o| *o != outcomes[0]);
+    let mut t = TOTALS.lock().unwrap_or_else(|e| e.into_inner());
+    t.requests += 1;
+    t.blocks += (out.len() / block) as u64;
+    t.by_format[usize::from(bc & 7)] += 1;
+    for (r, o) in t.readings.iter_mut().zip(&outcomes) {
+        r.failed += u64::from(!o.ok);
+        r.differing_requests += u64::from(o.differing_blocks > 0);
+        r.differing_blocks += o.differing_blocks as u64;
+        let left = source.len().saturating_sub(o.seen.consumed) as u64;
+        r.all_taken += u64::from(left == 0);
+        r.left_bytes += left;
+        r.bc7_dictionary_blocks += o.seen.bc7_dictionary_blocks as u64;
+        r.bc7_dictionary_bad_anchors += o.seen.bc7_dictionary_bad_anchors as u64;
+        r.bc7_other_blocks += o.seen.bc7_other_blocks as u64;
+        r.bc7_other_bad_anchors += o.seen.bc7_other_bad_anchors as u64;
+    }
+    if disagree {
+        t.disagreeing += 1;
+        if t.disagreeing <= 12 {
+            let line = outcomes
+                .iter()
+                .zip(NAMES)
+                .map(|(o, name)| {
+                    format!(
+                        "{name}: ok={} differing={} first={:?} taken={} dict={}/{} bad",
+                        o.ok,
+                        o.differing_blocks,
+                        o.first_differing,
+                        o.seen.consumed,
+                        o.seen.bc7_dictionary_bad_anchors,
+                        o.seen.bc7_dictionary_blocks
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join("; ");
+            tracing::info!(bc, blocks = out.len() / block, source = source.len(), "BCPack check: the readings disagree on a request: {line}");
+        }
+    }
+    // Every 200 requests, and whenever 5 s have passed since the last totals.
+    static PRINTED: Mutex<Option<std::time::Instant>> = Mutex::new(None);
+    let mut printed = PRINTED.lock().unwrap_or_else(|e| e.into_inner());
+    let stale = printed.is_none_or(|at| at.elapsed() >= std::time::Duration::from_secs(5));
+    if t.requests.is_multiple_of(200) || stale {
+        *printed = Some(std::time::Instant::now());
+        for (r, name) in t.readings.iter().zip(NAMES) {
+            tracing::info!(
+                reading = name,
+                requests = t.requests,
+                blocks = t.blocks,
+                bc1 = t.by_format[1],
+                bc3 = t.by_format[3],
+                bc4 = t.by_format[4],
+                bc5 = t.by_format[5],
+                bc6 = t.by_format[6],
+                bc7 = t.by_format[7],
+                disagreeing = t.disagreeing,
+                failed = r.failed,
+                differing_requests = r.differing_requests,
+                differing_blocks = r.differing_blocks,
+                all_input_taken = r.all_taken,
+                left_bytes = r.left_bytes,
+                bc7_dictionary_blocks = r.bc7_dictionary_blocks,
+                bc7_dictionary_bad_anchors = r.bc7_dictionary_bad_anchors,
+                bc7_other_blocks = r.bc7_other_blocks,
+                bc7_other_bad_anchors = r.bc7_other_bad_anchors,
+                "BCPack check (VICTORY_BCPACK_CHECK): the title's streams decoded every way, totals"
+            );
         }
     }
 }

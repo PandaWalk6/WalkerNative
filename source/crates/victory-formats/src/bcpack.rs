@@ -100,6 +100,9 @@ pub struct Tables {
     bc5: Vec<Plain>,
     bc6: Vec<(Bc6Ep, Bc6Ix)>,
     bc7: Vec<(Bc7Ep, Bc7Ix)>,
+    /// (K3) The BC7 dictionary as the other fork reads it
+    /// ([`Reading::dictionary_from_first`]).
+    bc7_first: Vec<(Bc7Ep, Bc7Ix)>,
 }
 
 struct Reader<'a>(&'a [u8]);
@@ -209,7 +212,7 @@ impl Tables {
                 (ep, ix)
             })
             .collect();
-        let bc7 = (0..DICTIONARY)
+        let (bc7, bc7_first) = (0..DICTIONARY)
             .map(|_| {
                 let mut ep = Bc7Ep {
                     ctrl: r.u16(),
@@ -218,19 +221,41 @@ impl Tables {
                 for v in ep.rows.as_flattened_mut() {
                     *v = r.u16();
                 }
-                let mut ix = Bc7Ix {
-                    bits: [r.u8(), r.u8()],
-                    ..Default::default()
-                };
-                // Unused: the widths again in all entries but the first.
-                r.u16();
-                // Only 15 slots for set 1, which no entry uses (0 bits).
-                for v in &mut ix.ix.as_flattened_mut()[..31] {
+                let bits = [r.u8(), r.u8()];
+                let mut raw = [0i16; 32];
+                for v in &mut raw {
                     *v = r.u16() as i16;
                 }
-                (ep, ix)
+                // The old reading (`VICTORY_BCPACK_READING=dict-second`): the
+                // first u16 taken for "the widths again" (it equals them in
+                // 254 of 255 entries), then 16 indices of set 0 and 15 of set 1.
+                // Wrong: every dictionary-referenced block took each pixel's
+                // index from the next pixel (see below).
+                let mut ix = Bc7Ix {
+                    bits,
+                    ..Default::default()
+                };
+                ix.ix.as_flattened_mut()[..31].copy_from_slice(&raw[1..]);
+                // (K3, port of VIcious-Scarlett 9ab241d / 9b48222
+                // `bcpack.rs:221-232`, github.com/BvtterFvcker/VIcious-Scarlett,
+                // after CheeseMeese's "cheese-6", GPL-3.0-or-later) 16 set-0
+                // indices from the first u16 (the anchor's, 4 in 253 entries),
+                // then 16 for set 1, which no entry uses (0 bits). Measured on
+                // the title's streams (`VICTORY_BCPACK_CHECK`, Series X open
+                // world, 2.62 M BC7 blocks): read so, no block comes out with an
+                // anchor index whose top bit is set, as no valid BC7 block has;
+                // read the old way, 2,578 of 11,393 dictionary-referenced blocks
+                // do, and 382,201 of the others through references to them.
+                let first = Bc7Ix {
+                    bits,
+                    ix: [
+                        raw[..16].try_into().unwrap_or_default(),
+                        raw[16..].try_into().unwrap_or_default(),
+                    ],
+                };
+                ((ep, ix), (ep, first))
             })
-            .collect();
+            .unzip();
         Ok(Tables {
             freq,
             start,
@@ -248,6 +273,7 @@ impl Tables {
             bc5,
             bc6,
             bc7,
+            bc7_first,
         })
     }
 }
@@ -256,6 +282,80 @@ impl Tables {
 /// the block count. The stream carries no size: bytes after the last one the
 /// lanes need are ignored, a stream that runs out is an error.
 pub fn decode(bc: u8, src: &[u8], dst: &mut [u8], tables: &Tables) -> Result<(), Error> {
+    decode_reading(bc, src, dst, tables, Reading::process(), &mut Seen::default())
+}
+
+/// (K3) Two places where two readings of the format exist: our old one
+/// (`Reading::default()`), and the one the VIcious-Scarlett fork carries since
+/// its 9ab241d/9b48222 (from CheeseMeese's "cheese-6"). Kept side by side so
+/// that the title's own streams can say which is right (`VICTORY_BCPACK_CHECK`,
+/// `victory-hle` `dstorage.rs`); they said: the dictionary as the other fork
+/// reads it (`Reading::process`, the default now), the lane rules alike.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Reading {
+    /// The BC7 dictionary's indices read from the first u16 after the widths
+    /// (16 + 16), instead of from the second (16 + 15).
+    pub dictionary_from_first: bool,
+    /// A lane that has delivered its symbol for the last position takes no
+    /// more input, instead of asking for its next header like any other.
+    pub finished_lanes_stop: bool,
+}
+
+impl Reading {
+    /// The four combinations: ours, ours with stopping lanes, the other
+    /// dictionary with our lanes, and the other fork's (both changed).
+    pub const ALL: [Reading; 4] = [
+        Reading { dictionary_from_first: false, finished_lanes_stop: false },
+        Reading { dictionary_from_first: false, finished_lanes_stop: true },
+        Reading { dictionary_from_first: true, finished_lanes_stop: false },
+        Reading { dictionary_from_first: true, finished_lanes_stop: true },
+    ];
+
+    /// The reading `decode` uses: the dictionary from its first u16 (the
+    /// title's streams bear it out, see `Tables::parse`) and our lane rule
+    /// (the other one changed no request of the title's), or what
+    /// `VICTORY_BCPACK_READING` asks for, read once: `dict-second` (the
+    /// dictionary as read before, for comparisons), `lanes-stop`,
+    /// comma-separated.
+    pub fn process() -> Reading {
+        static READING: std::sync::OnceLock<Reading> = std::sync::OnceLock::new();
+        *READING.get_or_init(|| {
+            let spec = std::env::var("VICTORY_BCPACK_READING").unwrap_or_default();
+            let has = |w: &str| spec.split(',').any(|s| s.trim() == w);
+            Reading {
+                dictionary_from_first: !has("dict-second"),
+                finished_lanes_stop: has("lanes-stop"),
+            }
+        })
+    }
+}
+
+/// (K3) What one decode saw, for comparing readings on real streams.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Seen {
+    /// Input bytes the lanes took.
+    pub consumed: usize,
+    /// BC7 blocks whose index reference is a dictionary entry.
+    pub bc7_dictionary_blocks: usize,
+    /// Of those, blocks with an anchor index whose top bit is set: no valid
+    /// BC7 block has one (the anchor is stored one bit short), so a right
+    /// decode of a lossless packing never makes one.
+    pub bc7_dictionary_bad_anchors: usize,
+    /// BC7 blocks referring to an earlier block or to nothing.
+    pub bc7_other_blocks: usize,
+    /// Of those, blocks with an anchor whose top bit is set (the control).
+    pub bc7_other_bad_anchors: usize,
+}
+
+/// [`decode`] with a chosen [`Reading`], noting what it saw in `seen`.
+pub fn decode_reading(
+    bc: u8,
+    src: &[u8],
+    dst: &mut [u8],
+    tables: &Tables,
+    reading: Reading,
+    seen: &mut Seen,
+) -> Result<(), Error> {
     let block = match bc {
         1 | 4 => 8,
         3 | 5 | 6 | 7 => 16,
@@ -276,7 +376,23 @@ pub fn decode(bc: u8, src: &[u8], dst: &mut [u8], tables: &Tables) -> Result<(),
     let stride = widths.len() * per;
     let mut records = vec![0u8; blocks * stride];
     let mut next = src.iter().copied();
-    lanes(tables, widths, per, blocks, |_| next.next(), &mut records)?;
+    let mut consumed = 0;
+    let fetch = |_: usize| {
+        let b = next.next();
+        consumed += usize::from(b.is_some());
+        b
+    };
+    let lanes_done = lanes(
+        tables,
+        widths,
+        per,
+        blocks,
+        fetch,
+        &mut records,
+        reading.finished_lanes_stop,
+    );
+    seen.consumed = consumed;
+    lanes_done?;
     let records = records.chunks_exact(stride);
     let out = dst.chunks_exact_mut(block);
     let t = tables;
@@ -286,8 +402,43 @@ pub fn decode(bc: u8, src: &[u8], dst: &mut [u8], tables: &Tables) -> Result<(),
         4 => plain(records, out, &t.bc4, &BC4, |s| bc4_residual(t, s), bc4_pack),
         5 => plain(records, out, &t.bc5, &BC5, |s| bc5_residual(t, s), bc5_pack),
         6 => bc6(records, out, &t.bc6),
-        _ => bc7(records, out, t),
+        _ => {
+            let dictionary = if reading.dictionary_from_first { &t.bc7_first } else { &t.bc7 };
+            bc7(records, out, t, dictionary, seen)
+        }
     }
+}
+
+/// (K3) One reading's decode of a stream, against a reference output.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Outcome {
+    /// The decode finished without an error.
+    pub ok: bool,
+    pub seen: Seen,
+    /// Blocks whose bytes differ from the reference's (all, if it failed).
+    pub differing_blocks: usize,
+    /// The first of them.
+    pub first_differing: Option<usize>,
+}
+
+/// (K3, `VICTORY_BCPACK_CHECK`) Decodes `src` with every [`Reading::ALL`],
+/// comparing each with `reference` (what the title was given).
+pub fn try_readings(bc: u8, src: &[u8], reference: &[u8], tables: &Tables) -> [Outcome; 4] {
+    let block = if matches!(bc, 1 | 4) { 8 } else { 16 };
+    let mut scratch = vec![0u8; reference.len()];
+    Reading::ALL.map(|reading| {
+        let mut seen = Seen::default();
+        let ok = decode_reading(bc, src, &mut scratch, tables, reading, &mut seen).is_ok();
+        let mut differing = scratch
+            .chunks(block)
+            .zip(reference.chunks(block))
+            .enumerate()
+            .filter(|(_, (a, b))| !ok || a != b)
+            .map(|(k, _)| k);
+        let first_differing = differing.next();
+        let differing_blocks = first_differing.map_or(0, |_| 1 + differing.count());
+        Outcome { ok, seen, differing_blocks, first_differing }
+    })
 }
 
 // Lanes.
@@ -413,6 +564,7 @@ fn lanes(
     blocks: usize,
     mut fetch: impl FnMut(usize) -> Option<u8>,
     records: &mut [u8],
+    finished_lanes_stop: bool,
 ) -> Result<(), Error> {
     let mut lanes = [Lane::default(); 16];
     let lanes = &mut lanes[..widths.len()];
@@ -434,7 +586,12 @@ fn lanes(
                 lane.step(t)?;
             }
             let waiting = lane.out.is_some() && done & bit != 0;
-            if lane.need && !waiting && taken < ROUND_BYTES {
+            // (K3, `Reading::finished_lanes_stop` only) The other fork's rule
+            // (VIcious-Scarlett 9b48222 `bcpack.rs:600-606`, "cheese-6"): a
+            // lane that has delivered its symbol for the last position takes
+            // no more input.
+            let finished = finished_lanes_stop && pos + 1 == blocks * per && done & bit != 0;
+            if lane.need && !waiting && !finished && taken < ROUND_BYTES {
                 // Past the end nothing arrives; in a valid stream only finished lanes ask there.
                 if let Some(b) = fetch(j) {
                     lane.latch = Some(b);
@@ -775,6 +932,8 @@ fn bc7<'a>(
     records: impl Iterator<Item = &'a [u8]>,
     out: impl Iterator<Item = &'a mut [u8]>,
     t: &Tables,
+    dictionary: &[(Bc7Ep, Bc7Ix)],
+    seen: &mut Seen,
 ) -> Result<(), Error> {
     let mut history = vec![(Bc7Ep::default(), Bc7Ix::default()); HISTORY];
     let zero = (Bc7Ep::default(), Bc7Ix::default());
@@ -813,7 +972,7 @@ fn bc7<'a>(
                 0,
             ],
         ];
-        let r = &pick(i, ep_ref, &history, &t.bc7, &zero).0;
+        let r = &pick(i, ep_ref, &history, dictionary, &zero).0;
         let mut ep = Bc7Ep {
             ctrl,
             ..Default::default()
@@ -836,7 +995,7 @@ fn bc7<'a>(
             }
         }
         let bits = BC7_INDEX[mode];
-        let rx = &pick(i, ix_ref, &history, &t.bc7, &zero).1;
+        let rx = &pick(i, ix_ref, &history, dictionary, &zero).1;
         let mut ix = Bc7Ix {
             bits,
             ..Default::default()
@@ -855,10 +1014,36 @@ fn bc7<'a>(
                 }
             }
         }
+        // (K3) Anchors with the top bit set: none in a right decode.
+        let bad = bc7_bad_anchor(&ix, subsets, usize::from(ctrl >> 8 & 63));
+        if ix_ref > i {
+            seen.bc7_dictionary_blocks += 1;
+            seen.bc7_dictionary_bad_anchors += usize::from(bad);
+        } else {
+            seen.bc7_other_blocks += 1;
+            seen.bc7_other_bad_anchors += usize::from(bad);
+        }
         history[i % HISTORY] = (ep, ix);
         bc7_pack(&ep, &ix, prec, block);
     }
     Ok(())
+}
+
+/// (K3) Whether an anchor index of the block has its top bit set, which
+/// `bc7_pack` cannot store (it writes the anchor one bit short).
+fn bc7_bad_anchor(ix: &Bc7Ix, subsets: usize, part: usize) -> bool {
+    let anchors: &[u8] = match subsets {
+        2 => &[0, ANCHOR2[part]],
+        3 => &[0, ANCHOR3A[part], ANCHOR3B[part]],
+        _ => &[0],
+    };
+    (0..2).any(|set| {
+        let bits = ix.bits[set];
+        bits != 0
+            && anchors
+                .iter()
+                .any(|&p| (ix.ix[set][usize::from(p)] as u16) & ((1 << bits) - 1) >= 1 << (bits - 1))
+    })
 }
 
 fn bc7_pack(ep: &Bc7Ep, ix: &Bc7Ix, prec: [u8; 4], out: &mut [u8]) {
@@ -1245,6 +1430,13 @@ mod tests {
     /// that has finished still asks: a filler fragment (two payload bytes)
     /// brings its state to 2^24 with a byte latched, which parks it for good.
     fn stream(t: &Tables, widths: &[u8], per: usize, records: &[Vec<u8>]) -> Vec<u8> {
+        stream_by(t, widths, per, records, false)
+    }
+
+    /// (K3) [`stream`] for either lane rule: with `stop` (finished lanes take
+    /// no more input) no filler fragment is written, only a byte where a
+    /// lane still asks.
+    fn stream_by(t: &Tables, widths: &[u8], per: usize, records: &[Vec<u8>], stop: bool) -> Vec<u8> {
         let stride = widths.len() * per;
         let mut queues: Vec<std::collections::VecDeque<u8>> = (0..widths.len())
             .map(|j| {
@@ -1253,20 +1445,26 @@ mod tests {
                     .flat_map(|r| r[j * per..j * per + per].to_vec())
                     .collect();
                 let mut bytes = fragment(widths[j], &syms);
-                bytes.extend([0, 1, 0, 0]);
+                if !stop {
+                    bytes.extend([0, 1, 0, 0]);
+                }
                 bytes.into()
             })
             .collect();
         let mut out = Vec::new();
         let mut check = vec![0; records.len() * stride];
         let fetch = |j: usize| {
-            let b = queues[j]
-                .pop_front()
-                .expect("a parked lane asked for input");
+            // (With `stop`, a lane whose fragment ends in the step that delivers its last
+            // symbol still asks once: it is given a byte it never uses.)
+            let b = match queues[j].pop_front() {
+                Some(b) => b,
+                None if stop => 0,
+                None => panic!("a parked lane asked for input"),
+            };
             out.push(b);
             Some(b)
         };
-        lanes(t, widths, per, records.len(), fetch, &mut check).unwrap();
+        lanes(t, widths, per, records.len(), fetch, &mut check, stop).unwrap();
         assert_eq!(check, records.concat());
         out
     }
@@ -1315,7 +1513,7 @@ mod tests {
         let src = stream(&t, &BC4_LANES, 1, &records);
         let mut got = vec![0u8; records.len() * 12];
         let mut next = src.iter().copied();
-        lanes(&t, &BC4_LANES, 1, records.len(), |_| next.next(), &mut got).unwrap();
+        lanes(&t, &BC4_LANES, 1, records.len(), |_| next.next(), &mut got, false).unwrap();
         assert_eq!(got, records.concat());
     }
 
@@ -1640,7 +1838,7 @@ mod tests {
                 let src = stream(&t, widths, per, &records);
                 let mut got = vec![0u8; records.concat().len()];
                 let mut next = src.iter().copied();
-                lanes(&t, widths, per, blocks, |_| next.next(), &mut got).unwrap();
+                lanes(&t, widths, per, blocks, |_| next.next(), &mut got, false).unwrap();
                 assert_eq!(got, records.concat(), "{widths:?} x{per}, {blocks} blocks");
             }
         }
@@ -1705,15 +1903,158 @@ mod tests {
         assert!(n > 0);
     }
 
-    /// A dictionary entry stands in for a block the decoder made: a set with
-    /// 0 index bits holds no indices, and pixel 0 is the anchor (top bit clear).
+    /// A dictionary entry stands in for a block the decoder made: one index
+    /// set (the second has 0 bits), and pixel 0 is the anchor (top bit
+    /// clear). (K3: as VIcious-Scarlett 9b48222's `bc7_dictionary_indices_line_up_cheese6`;
+    /// the old reading passed the old form of this test too, so it decides nothing alone.)
     #[test]
     fn bc7_dictionary_indices_line_up() {
         let t = Tables::builtin().unwrap();
-        for (k, (_, ix)) in t.bc7.iter().enumerate() {
+        for (k, (_, ix)) in t.bc7_first.iter().enumerate() {
             let anchor = 0..1 << (ix.bits[0] - 1);
-            let ok = (ix.bits[1] != 0 || ix.ix[1] == [0; 16]) && anchor.contains(&ix.ix[0][0]);
+            let ok = ix.bits[1] == 0 && anchor.contains(&ix.ix[0][0]);
             assert!(ok, "entry {k}: {:?}", ix.ix);
         }
+    }
+
+    /// (K3) The old reading of the BC7 dictionary takes pixel p from the slot
+    /// the right one takes pixel p + 1 from.
+    #[test]
+    fn bc7_dictionary_readings_are_one_slot_apart() {
+        let t = Tables::builtin().unwrap();
+        for (k, ((_, old), (_, first))) in t.bc7.iter().zip(&t.bc7_first).enumerate() {
+            assert_eq!(old.ix.as_flattened()[..31], first.ix.as_flattened()[1..], "entry {k}");
+            assert_eq!(old.bits, first.bits, "entry {k}");
+        }
+    }
+
+    /// (K3) A valid BC7 block (mode 6) packed against BC7 dictionary entry
+    /// `k` (index residuals against the entry, as the title's packer makes
+    /// them: measured on its streams, where only the dictionary read from its
+    /// first u16 gives valid blocks) decodes to itself. Read the old way the
+    /// indices come out shifted by a pixel and the block is another one.
+    #[test]
+    fn a_bc7_block_packed_against_the_dictionary_decodes_to_itself() {
+        const BC7_WIDTHS: [u8; 16] = [3, 3, 7, 7, 7, 7, 7, 6, 6, 4, 5, 7, 7, 7, 7, 4];
+        // Our synthetic models (uniform, which `fragment` writes for) with the shipped BC7 dictionary.
+        let mut raw = tables();
+        let shipped = include_bytes!("bcpack-tables.bin");
+        let dict = TABLES_SIZE - DICTIONARY * 116;
+        raw[dict..].copy_from_slice(&shipped[dict..]);
+        let t = Tables::parse(&raw).unwrap();
+        let zz = |v: i16| if v >= 0 { (2 * v) as u8 } else { (-2 * v - 1) as u8 };
+        // Spreads a 4-bit value over the even (or odd) bits of a byte, as `nibbles` reads them.
+        let spread = |u: u8, odd: bool| (0..4).fold(0u8, |a, k| a | (u >> k & 1) << (2 * k + u8::from(odd)));
+        let mut checked = 0;
+        for k in [5usize, 86, 120] {
+            let entry = &t.bc7_first[k].1;
+            assert_eq!(entry.bits, [4, 0]);
+            // The block's own indices: an anchor with its top bit clear, the rest any 4-bit values.
+            let want: [i16; 16] = std::array::from_fn(|p| if p == 0 { 3 } else { ((p as i16 * 5 + k as i16) % 16) - 8 });
+            let mut s = vec![0u8; 32];
+            // Index reference: dictionary entry k for block 0 (k + 1); the endpoint reference is
+            // that plus a zigzag delta: -(k + 1) makes it 0, none.
+            let r = (k + 1) as u8;
+            let even = |v: u8| (0..4).fold(0u8, |a, b| a | (v >> (2 * b) & 1) << b);
+            (s[2], s[3]) = (even(r), even(r >> 1));
+            let d = (2 * (k + 1) - 1) as u8;
+            (s[0], s[1]) = (even(d), even(d >> 1));
+            assert_eq!(references(&s, true), (0, k + 1));
+            s[4] = zz(0x55);
+            s[6] = zz(9);
+            for p in 0..16 {
+                // Residual against the entry, modulo 16, as a signed 4-bit value.
+                let d = ((want[p] - entry.ix[0][p]) & 15) as i16;
+                let d = if d >= 8 { d - 16 } else { d };
+                let (kk, b, h) = (p / 4, p % 4 / 2, p % 2);
+                let odd = if kk < 3 { h == 0 } else { h == 1 };
+                s[[22, 24, 26, 28][kk] + b] |= spread(zz(d), odd);
+            }
+            let src = stream(&t, &BC7_WIDTHS, 2, std::slice::from_ref(&s));
+            let decode_as = |dictionary_from_first: bool| {
+                let mut out = [0u8; 16];
+                let reading = Reading { dictionary_from_first, ..Default::default() };
+                decode_reading(7, &src, &mut out, &t, reading, &mut Seen::default()).unwrap();
+                out
+            };
+            // The block itself, packed as the decoder packs.
+            let mut ep = Bc7Ep { ctrl: 0x46, ..Default::default() };
+            ep.rows[0][0] = 0x55 << 8;
+            ep.rows[0][2] = 9 << 9;
+            let ix = Bc7Ix { bits: [4, 0], ix: [want, [0; 16]] };
+            let mut block = [0u8; 16];
+            bc7_pack(&ep, &ix, bc7_precision(0x46), &mut block);
+            assert_eq!(decode_as(true), block, "entry {k}");
+            assert_ne!(decode_as(false), block, "entry {k}");
+            checked += 1;
+        }
+        assert_eq!(checked, 3);
+    }
+
+    /// (K3) The two lane rules on streams written for each. A stream written
+    /// for lanes that stop (no filler) decodes with that rule; with ours a
+    /// finished lane takes a byte that belongs to a lane still decoding, and
+    /// the last records come out wrong or the stream runs out. Which rule the
+    /// console's streams follow is for their data to say (`try_readings`).
+    #[test]
+    fn finished_lanes_rules_differ_on_a_stream_without_filler() {
+        let t = Tables::parse(&tables()).unwrap();
+        let layouts: [(&[u8], usize); 3] = [
+            (&[7, 7, 4, 5, 4, 4, 5, 4, 7, 7, 7, 7], 1),
+            (&BC4_LANES, 1),
+            (&[3, 3, 7, 7, 7, 7, 7, 6, 6, 4, 5, 7, 7, 7, 7, 4], 2),
+        ];
+        // Most streams decode the same either way: a finished lane that asks
+        // past the end gets nothing. Only where a lane finishes while another
+        // still needs bytes does ours deal it one of them.
+        let (mut cases, mut wrong) = (0, 0);
+        for (widths, per) in layouts {
+            for blocks in 1..=60 {
+                let records = random_records(widths, per, blocks, false);
+                let want = records.concat();
+                let src = stream_by(&t, widths, per, &records, true);
+                let run = |stop: bool| {
+                    let mut got = vec![0u8; want.len()];
+                    let mut next = src.iter().copied();
+                    lanes(&t, widths, per, blocks, |_| next.next(), &mut got, stop).map(|()| got)
+                };
+                assert_eq!(run(true), Ok(want.clone()), "{widths:?} x{per}, {blocks} blocks");
+                cases += 1;
+                wrong += usize::from(run(false) != Ok(want.clone()));
+            }
+        }
+        assert!(wrong > 0, "ours decoded all {cases} streams written for stopping lanes");
+    }
+
+    /// (K3) A stream written for stopping lanes that ours decodes wrongly: the
+    /// BC4 layout's first such block count.
+    fn stop_stream_ours_gets_wrong(t: &Tables) -> (usize, Vec<u8>) {
+        (1..=200)
+            .find_map(|blocks| {
+                let records = random_records(&BC4_LANES, 1, blocks, false);
+                let src = stream_by(t, &BC4_LANES, 1, &records, true);
+                let mut got = vec![0u8; blocks * 12];
+                let mut next = src.iter().copied();
+                let ours = lanes(t, &BC4_LANES, 1, blocks, |_| next.next(), &mut got, false);
+                (ours.is_err() || got != records.concat()).then_some((blocks, src))
+            })
+            .expect("a stream ours decodes wrongly")
+    }
+
+    /// (K3) `try_readings` reports each reading against the given output: on
+    /// a BC4 stream (no dictionary) the two dictionary readings agree, and a
+    /// stream written for stopping lanes is right only under that rule.
+    #[test]
+    fn try_readings_tells_the_rules_apart() {
+        let t = Tables::parse(&tables()).unwrap();
+        let (blocks, src) = stop_stream_ours_gets_wrong(&t);
+        let mut want = vec![0u8; blocks * 8];
+        let reading = Reading { finished_lanes_stop: true, ..Default::default() };
+        decode_reading(4, &src, &mut want, &t, reading, &mut Seen::default()).unwrap();
+        let got = try_readings(4, &src, &want, &t);
+        assert_eq!(got[0], got[2]);
+        assert_eq!(got[1], got[3]);
+        assert!(got[1].ok && got[1].differing_blocks == 0 && got[1].seen.consumed == src.len());
+        assert!(!got[0].ok || got[0].differing_blocks > 0);
     }
 }

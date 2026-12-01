@@ -9,7 +9,7 @@ No game files are included. You need your own copy of the game.
 
 | Path | What it is |
 |---|---|
-| `build/victory.exe` | The tested program (Windows x64, diagnostics build). SHA-256 `2837e229c7503069852b54bbd2b491c1943a0969e154add7523fcf4d3ae48e9b` |
+| `build/victory.exe` | The tested program (Windows x64, diagnostics build). SHA-256 `c32ec82093fefedd5a9c1b29338b668254d806d54d54b0c71537c4d2b42588b4` |
 | `source/` | The source tree that program was built from (one snapshot) |
 | `benchmark-settings.txt` | The settings of the measured configuration, one `NAME=value` per line |
 | `benchmark-settings-series-x.txt` | The three settings that differ for the Series X console profile |
@@ -45,11 +45,14 @@ there and your own build otherwise.
 
 ## What this build is
 
-The combined build plus the fix for the warped shapes:
+The combined build plus the fix for the warped shapes and the texture decoder fix:
 
 - title memory read in place and the pool pull (the "combined" configuration);
 - card memory shared by section (`VICTORY_SECTION_CARD=1`), which removes the warped shapes seen near characters
   in the prison.
+- the BC7 texture decoder fix (the dictionary's indices read from the right place). It corrects how BC7 textures
+  are decoded; a dark patch seen on a face with the old decoder is the likely symptom, not yet shown on a matched
+  pair. Added in this version of the package.
 
 ## Measurements
 
@@ -66,7 +69,12 @@ present trace, warmed-up stretches only, both runs of a pair cut at the same sec
 
 The timing pairs for shared card memory were run on the build before this one, which chose the memory section by
 buffer size. This build chooses it by the section's reserved size (`VICTORY_SECTION_CARD_AT=section+297,section+710`);
-a check run showed it forms the same group, but this exact program has not been timed.
+a check run showed it forms the same group, but this exact program has not been timed. The decoder fix was added after the
+timing runs as well; it changes how textures are decoded when they load, not the per-frame work.
+
+This exact program then passed a 7-minute prison check run (Series S): the told check 105 passes and no failure,
+the card check 12,620 frames with no mismatch, one memory section chosen, no errors; faces and the doorway shot
+looked right in its captures.
 
 ## Known open problems
 
