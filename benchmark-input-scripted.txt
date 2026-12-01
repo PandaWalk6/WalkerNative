@@ -1,0 +1,8 @@
+# Scripted input of our prison test run. run-benchmark.cmd applies these lines on top of benchmark-settings.txt
+# only when "scripted" is given. They press through the menus by frame number, load the save and then walk a fixed
+# route; they only make sense with the same save, and while they are on the program ignores your own input
+# (VICTORY_KEYS_ONLY=1). Leave "scripted" out to play yourself.
+VICTORY_KEYS_ONLY=1
+VICTORY_KEYS=172-173:L,177-178:W,182-183:J,187-188:S,318-320:L,326-330:W,338-340:J,347-351:W
+VICTORY_KEYS_FRAME=6510-6545:S,6605-6635:L,6710-6750:W,6810-6845:D,6890-6925:W
+VICTORY_AUTO_INPUT=d>=8,w2,rep(A,1,d>=1000)

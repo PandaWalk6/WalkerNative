@@ -1,5 +1,6 @@
 # Settings of the measured configuration, one NAME=value per line (environment variables read by victory.exe).
-# run-benchmark.cmd sets every line that does not start with # and then starts the program.
+# run-benchmark.cmd sets every line that does not start with # and then starts the program. You play: nothing here
+# scripts the input. (The scripted replay of our prison test run is in benchmark-input-scripted.txt.)
 #
 # 1. The test base (the layer's tuning the measurements started from)
 VICTORY_PIPELINE_BOOK=1
@@ -121,9 +122,5 @@ VICTORY_SECTION_CARD=1
 VICTORY_SECTION_CARD_AT=section+297,section+710
 VICTORY_REFCLASS=1
 #
-# 3. Scripted input of the prison test run (only meaningful with the same save; remove these to play by hand)
+# 3. Input: the title sees one pad, fed by the keyboard and by every controller
 VICTORY_ONE_PAD=1
-VICTORY_KEYS_ONLY=1
-VICTORY_KEYS=172-173:L,177-178:W,182-183:J,187-188:S,318-320:L,326-330:W,338-340:J,347-351:W
-VICTORY_KEYS_FRAME=6510-6545:S,6605-6635:L,6710-6750:W,6810-6845:D,6890-6925:W
-VICTORY_AUTO_INPUT=d>=8,w2,rep(A,1,d>=1000)

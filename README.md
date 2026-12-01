@@ -13,10 +13,25 @@ No game files are included. You need your own copy of the game.
 | `source/` | The source tree that program was built from (one snapshot) |
 | `benchmark-settings.txt` | The settings of the measured configuration, one `NAME=value` per line |
 | `benchmark-settings-series-x.txt` | The three settings that differ for the Series X console profile |
-| `run-benchmark.cmd` | Sets those settings and starts the program: `run-benchmark.cmd "path\to\game executable"` for the Series S profile, `run-benchmark.cmd "path\to\game executable" series-x` for Series X |
+| `benchmark-input-scripted.txt` | The scripted input of our prison test run (off unless asked for) |
+| `run-benchmark.cmd` | Sets those settings and starts the program |
 
-The Series X launch option uses the settings our own Series X test runs used. This build has not been timed or
-checked on the Series X profile; all the numbers below are Series S.
+## Running it
+
+```
+run-benchmark.cmd "path\to\game executable"                      Series S profile, you play
+run-benchmark.cmd "path\to\game executable" series-x             Series X profile, you play
+run-benchmark.cmd "path\to\game executable" series-s scripted    the scripted replay of our prison test run
+```
+
+- **You play by default.** Keyboard and controllers both work. Nothing presses buttons for you: load your save from
+  the game's own menu.
+- **`scripted`** replays the input of our prison test run (menu presses by frame number, then a fixed walk). It only
+  makes sense with the same save, and your own input is ignored while it is on. An earlier version of this package
+  had the scripted input on always, which is why the controls did not respond.
+- **`series-x`** uses the settings our own Series X test runs used. One 10-minute Series X prison run of this build
+  paced at a 33.3 ms median with no freeze after warm-up; it has not been through the full checks on that profile.
+  The numbers below are Series S.
 
 To build it yourself from `source/` with Rust 1.98.1 (Windows x64, the same diagnostics profile):
 
