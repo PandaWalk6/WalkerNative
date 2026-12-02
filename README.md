@@ -89,6 +89,24 @@ looked right in its captures.
   Not attributed.
 - City: one check run flagged writes by the upscaler library that were later confirmed picked up. Not settled.
 - The first minutes of a session build pipelines and stutter; the numbers above leave that part out.
+- City: raised road markers close to the camera render as flat black blobs on and off (farther away they are right).
+  Seen in every build we have, so it is older than this build's changes. Cause not found.
+- City: some runs spend the first 45 to 70 seconds of play compiling about 3,860 start-up pipelines, whatever the
+  settings. Cause not found; it makes whole-run city timings unreliable, so none are given here.
+
+## In progress, not in this program
+
+Work that has passed its own checks on separate branches but is not merged, so it is NOT in `build/victory.exe` or
+`source/` here (state of 2026-12-02):
+
+- The game's uploads told at the write: "told" memory read 36.0 -> 14.8 MiB a frame and second copies of constants
+  17,429 -> 5,148 a frame in the city, with memory checks and pictures clean in city, open world and prison for each
+  of the two hooks. No valid whole-frame timing yet.
+- A pipeline store that builds pipelines ahead and loads them at start: in a 10-minute Series X city test no pipeline
+  was built in play and there was no stall of half a second or more. It needs a cache filled on your own machine.
+- Fewer buffer creations in play (pools), native descriptor binding (about 5 % less translation thread time in the
+  prison, no frame gain measured), and ray tracing through the game's own structure builder (runs at 30 fps in the
+  prison on the Series S profile in one off/on pair; picture not yet verified beyond a few views).
 
 ## Licence
 
