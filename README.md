@@ -31,7 +31,9 @@ run-benchmark.cmd "path\to\game executable" series-s scripted    the scripted re
   had the scripted input on always, which is why the controls did not respond.
 - **`series-x`** uses the settings our own Series X test runs used. One 10-minute Series X prison run of this build
   paced at a 33.3 ms median with no freeze after warm-up; it has not been through the full checks on that profile.
-  The numbers below are Series S.
+  One hand-played Series X prison run of this exact program in a 1920x1080 window (529 s counted after warm-up, a
+  single run): 28.1 fps average, 29.9 fps median, 1 % low 9.6 fps, 5 % low 14.2 fps, one freeze over 200 ms (875 ms).
+  Every other run here used a 960x540 window. The numbers below are Series S.
 
 To build it yourself from `source/` with Rust 1.98.1 (Windows x64, the same diagnostics profile):
 
@@ -80,6 +82,9 @@ looked right in its captures.
 
 - A freeze of about one second in roughly half of quiet prison runs of the combined configuration. Cause not found yet.
 - Rare black marks on walls under heavy machine load (seen in one run of five).
+- The player's legs render black for a moment in the prison corridor walk. Seen at the same moment in five runs of
+  five, including a run with none of this build's changes switched on (no in-place memory, no pool pull, no shared
+  card memory), so it is older than those changes. Cause not found; not yet compared with the console's picture.
 - Open world: one check run logged a stale byte in memory outside the shared section; two quiet repeats were clean.
   Not attributed.
 - City: one check run flagged writes by the upscaler library that were later confirmed picked up. Not settled.
