@@ -31,9 +31,10 @@ run-benchmark.cmd "path\to\game executable" series-s scripted    the scripted re
   had the scripted input on always, which is why the controls did not respond.
 - **`series-x`** uses the settings our own Series X test runs used. One 10-minute Series X prison run of this build
   paced at a 33.3 ms median with no freeze after warm-up; it has not been through the full checks on that profile.
-  One hand-played Series X prison run of this exact program in a 1920x1080 window (529 s counted after warm-up, a
-  single run): 28.1 fps average, 29.9 fps median, 1 % low 9.6 fps, 5 % low 14.2 fps, one freeze over 200 ms (875 ms).
-  Every other run here used a 960x540 window. The numbers below are Series S.
+  One hand-played Series X prison run of this exact program (529 s counted after warm-up, a single run): 28.1 fps
+  average, 29.9 fps median, 1 % low 9.6 fps, 5 % low 14.2 fps, one freeze over 200 ms (875 ms). Like every run here it
+  used a 960x540 window (an earlier version of this text said 1920x1080: the larger window had been asked for but the
+  settings kept 960x540). The numbers below are Series S.
 
 To build it yourself from `source/` with Rust 1.98.1 (Windows x64, the same diagnostics profile):
 
