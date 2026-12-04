@@ -1,0 +1,3648 @@
+diff --git a/crates/victory-gpu/src/descriptor/host.rs b/crates/victory-gpu/src/descriptor/host.rs
+index b86ba10..1a7d92b 100644
+--- a/crates/victory-gpu/src/descriptor/host.rs
++++ b/crates/victory-gpu/src/descriptor/host.rs
+@@ -1014,6 +1014,12 @@ struct Waiting {
+     /// the fingerprint it had at the upload, how many looks found it
+     /// unchanged, and the frame of the upload. A fingerprint of 0: none.
+     checked: (u64, u64, u64, u8, u64),
++    /// (Engineer NT1, `VICTORY_TEX_MAP`) Why it was put here: a `crate::texmap::W_*` (a descriptor write, the
++    /// runtime's mapping or writing under its view, page writes, a short read, a bake, levels waiting).
++    why: u8,
++    /// (Engineer NT1, `VICTORY_TEX_KNOWN`) For a slot looked at again: the textures' tells generation its print was
++    /// read at (`crate::textold::now`; 0: not known).
++    since: u64,
+ }
+ 
+ /// (Fox T, diagnostics, `VICTORY_LIST_CALLS=1`) The texture queue's lock
+@@ -1220,7 +1226,8 @@ impl TextureQueue {
+         }
+         self.writes += 1;
+         let write = self.writes;
+-        self.put(index, Waiting { due, written: frame, write, looks: 0, mapped: 0, checked: (0, 0, 0, 0, 0) });
++        let why = crate::texmap::W_WRITTEN as u8;
++        self.put(index, Waiting { due, written: frame, write, looks: 0, mapped: 0, checked: (0, 0, 0, 0, 0), why, since: 0 });
+     }
+ 
+     fn remove(&mut self, index: u32) {
+@@ -1273,6 +1280,27 @@ impl TextureQueue {
+     }
+ }
+ 
++/// (Engineer NT1; an outside reviewer's point, `VICTORY_BAKE_SERVED_EXACT`) What a bake's pass served whole: its heap
++/// (the host heap's address), the frame, the heap's write count when the pass TOOK its due slots (not after it: a slot
++/// written meanwhile was not served), and the earliest due frame of the slots it left for later
++/// ([`HostHeap::texture_slots_due_counted`]).
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub(crate) struct BakeServed {
++    pub(crate) heap: usize,
++    pub(crate) frame: u64,
++    pub(crate) writes: u64,
++    pub(crate) next_due: u64,
++}
++
++impl BakeServed {
++    /// Whether a later bake of `heap` in `frame` may go without a pass: the same heap and frame, nothing written or
++    /// made due since the slots were taken (`writes`: the heap's count now), no memory noted since (`noted`), and none
++    /// of the slots left due by `horizon` (the frame up to which its pass would take slots).
++    pub(crate) fn covers(&self, heap: usize, frame: u64, writes: u64, noted: bool, horizon: u64) -> bool {
++        self.heap == heap && self.frame == frame && self.writes == writes && !noted && horizon < self.next_due
++    }
++}
++
+ /// The slots due ([`TextureQueue::due_and_census`]): (slot, write number)
+ /// of those looked at before and of the others.
+ #[derive(Default)]
+@@ -1390,11 +1418,13 @@ impl TextureQueue {
+     /// with fingerprint `print`: looked at again from frame `due`, for a
+     /// title that fills a texture's memory after it wrote the view (the
+     /// `looks`-th such look; `uploaded` is the upload's frame).
++    /// (NT1) `since`: the tells' generation the print was read at (0: not known).
+     #[allow(clippy::too_many_arguments)]
+-    fn recheck(&mut self, index: u32, write: u64, due: u64, at: (u64, u64), print: u64, looks: u8, uploaded: u64) {
++    fn recheck(&mut self, index: u32, write: u64, due: u64, at: (u64, u64), print: u64, looks: u8, uploaded: u64, since: u64) {
+         if let Some(w) = self.same(index, write) {
+             (w.due, w.looks, w.mapped) = (due, 1, 0);
+             w.checked = (at.0, at.1, print, looks, uploaded);
++            w.since = since;
+         }
+     }
+ 
+@@ -1404,15 +1434,47 @@ impl TextureQueue {
+         self.slots.get(&index).map(|w| w.checked).filter(|c| c.2 != 0)
+     }
+ 
++    /// (NT1) [`TextureQueue::checked`], and the tells' generation its print was read at.
++    fn checked_since(&self, index: u32) -> Option<((u64, u64, u64, u8, u64), u64)> {
++        self.slots.get(&index).filter(|w| w.checked.2 != 0).map(|w| (w.checked, w.since))
++    }
++
+     /// The memory slot `index`'s texture lies in was mapped, unmapped or
+     /// written in `frame`: the slot is looked at from frame `due` as one
+     /// written now, whatever was known of it (a pass at work on it does
+     /// not take it out).
+     fn changed(&mut self, index: u32, frame: u64, due: u64) {
++        self.changed_by(index, frame, due, crate::texmap::W_MEMORY);
++    }
++
++    /// [`TextureQueue::changed`], `why` (`crate::texmap::W_*`) noted for the map.
++    fn changed_by(&mut self, index: u32, frame: u64, due: u64, why: usize) {
+         self.writes += 1;
+         let write = self.writes;
+         let due = self.slots.get(&index).map_or(due, |w| w.due.min(due));
+-        self.put(index, Waiting { due, written: frame, write, looks: 0, mapped: 0, checked: (0, 0, 0, 0, 0) });
++        let why = why as u8;
++        self.put(index, Waiting { due, written: frame, write, looks: 0, mapped: 0, checked: (0, 0, 0, 0, 0), why, since: 0 });
++    }
++
++    /// (Engineer NT1; an outside reviewer's point, `VICTORY_BAKE_SERVED_EXACT`) [`TextureQueue::due`] at `frame` with,
++    /// in the same look (under the same lock), the write count and the earliest due frame of the slots not due by then
++    /// (`u64::MAX`: none): what a bake's pass serves, and from when it does not cover the queue any more.
++    fn due_counted(&self, frame: u64, max: usize) -> (Vec<(u32, u64)>, u64, u64) {
++        let next = self.slots.values().map(|w| w.due).filter(|&d| d > frame).min().unwrap_or(u64::MAX);
++        (self.due(frame, max), self.writes, next)
++    }
++
++    /// (Engineer NT1, `VICTORY_TEX_MAP`) Why slot `index` is in the queue now: the `n`-th look of the recheck chain,
++    /// uploaded in part, looked at before with nothing there, or why it was put there.
++    fn why(&self, index: u32) -> usize {
++        use crate::texmap as tm;
++        match self.slots.get(&index) {
++            None => tm::W_UNKNOWN,
++            Some(w) if w.checked.2 != 0 => tm::W_RECHECK + usize::from(w.checked.3.min(4)),
++            Some(w) if w.mapped > 0 => tm::W_PARTLY,
++            Some(w) if w.looks > 0 => tm::W_LATER,
++            Some(w) => usize::from(w.why),
++        }
+     }
+ 
+     /// Bytes of slot `index`'s memory that were mapped at its last upload
+@@ -2176,6 +2238,15 @@ impl HostHeap {
+         (if max == 0 { Vec::new() } else { textures.due(frame, max) }, textures.census(frame))
+     }
+ 
++    /// (Engineer NT1, `VICTORY_BAKE_SERVED_EXACT`) [`HostHeap::texture_slots_due`] with, taken under the same lock as
++    /// the due slots, the queue's write count and the earliest due frame of the slots not due by `frame`
++    /// ([`TextureQueue::due_counted`]).
++    pub(crate) fn texture_slots_due_counted(&self, frame: u64, max: usize) -> (Vec<(u32, u64)>, [u64; 5], u64, u64) {
++        let textures = self.queue();
++        let (due, writes, next) = textures.due_counted(frame, max);
++        (due, textures.census(frame), writes, next)
++    }
++
+     /// A number that changes when a slot is written or made due anew, and
+     /// whether memory was noted since a pass last took the notes.
+     pub(crate) fn texture_news(&self) -> (u64, bool) {
+@@ -2221,9 +2292,10 @@ impl HostHeap {
+         print: u64,
+         looks: u8,
+         uploaded: u64,
++        since: u64,
+     ) {
+         let mut textures = self.queue();
+-        textures.recheck(index, write, due, at, print, looks, uploaded);
++        textures.recheck(index, write, due, at, print, looks, uploaded, since);
+     }
+ 
+     /// See [`TextureQueue::checked`].
+@@ -2231,6 +2303,11 @@ impl HostHeap {
+         self.queue().checked(index)
+     }
+ 
++    /// (Engineer NT1) See [`TextureQueue::checked_since`].
++    pub(crate) fn texture_slot_checked_since(&self, index: u32) -> Option<((u64, u64, u64, u8, u64), u64)> {
++        self.queue().checked_since(index)
++    }
++
+     /// Nothing to upload at title slot `index` now (its memory is not
+     /// mapped, or no more of it than before): looked at again after 1, 2,
+     /// 4, ... frames, at most `most`.
+@@ -2308,11 +2385,26 @@ impl HostHeap {
+         slots.retain(|&slot| !self.tabled_lately(slot, frame));
+         let mut textures = self.queue();
+         for &slot in &slots {
+-            textures.changed(slot, frame, frame + 1);
++            textures.changed_by(slot, frame, frame + 1, crate::texmap::W_SHORT);
+         }
+         slots.len()
+     }
+ 
++    /// (Engineer NT1, `VICTORY_TEX_MAP`) Why title slot `index` is in the texture queue now (`crate::texmap::W_*`), and
++    /// the frame its entry was put there (written, or its memory changed; 0: not in the queue).
++    pub(crate) fn texture_slot_why(&self, index: u32) -> (usize, u64) {
++        let q = self.queue();
++        (q.why(index), q.slots.get(&index).map_or(0, |w| w.written))
++    }
++
++    /// (Engineer NT1, `VICTORY_TEX_AT_COPY`) The title slots whose placed texture holds bytes of `[start, end)`.
++    pub(crate) fn placed_slots_holding(&self, start: u64, end: u64) -> Vec<u32> {
++        let mut slots = self.placed.lock().unwrap_or_else(|e| e.into_inner()).slots_holding(start, end);
++        slots.sort_unstable();
++        slots.dedup();
++        slots
++    }
++
+     /// Takes the ranges of title memory written behind the guards' back
+     /// since the last call ([`page_written`]) and finds the slots whose
+     /// placed texture holds bytes of them ([`Spans::slots_holding`]). A
+@@ -2387,7 +2479,7 @@ impl HostHeap {
+         let mut textures = self.queue();
+         slots.retain(|slot| textures.slots.get(slot).is_none_or(|w| w.mapped > 0 || w.checked.2 != 0));
+         for &slot in &slots {
+-            textures.changed(slot, frame, frame);
++            textures.changed_by(slot, frame, frame, crate::texmap::W_BAKE);
+         }
+         slots.len()
+     }
+@@ -2415,7 +2507,7 @@ impl HostHeap {
+             return [held, slots.len(), 0];
+         }
+         for &slot in &slots {
+-            textures.changed(slot, frame, frame + PAGE_WRITE_AFTER);
++            textures.changed_by(slot, frame, frame + PAGE_WRITE_AFTER, crate::texmap::W_PAGES);
+         }
+         [held, slots.len(), slots.len()]
+     }
+@@ -2497,7 +2589,7 @@ impl HostHeap {
+         slots.retain(|&slot| !self.tabled_lately(slot, frame));
+         let mut textures = self.queue();
+         for &slot in &slots {
+-            textures.changed(slot, frame, frame + 1);
++            textures.changed_by(slot, frame, frame + 1, crate::texmap::W_WAITING);
+         }
+         crate::tiles::STATS[10].fetch_add(slots.len() as u64, std::sync::atomic::Ordering::Relaxed);
+         slots.len()
+@@ -5606,7 +5698,7 @@ mod tests {
+         let w2 = write(&q, 2);
+         q.later(2, w2, 4, 4);
+         q.partly(2, w2, 6, 4096);
+-        q.recheck(2, w2, 8, (0x1000, 4096), 7, 0, 6);
++        q.recheck(2, w2, 8, (0x1000, 4096), 7, 0, 6, 0);
+         q.hold(2, w2, 9);
+         assert_eq!(marks.get(2), Some(w2));
+         for at in [0, 5, 9, u64::MAX] {
+@@ -5625,6 +5717,84 @@ mod tests {
+         assert!(plain.take_out(40));
+     }
+ 
++    /// (Engineer NT1; an outside reviewer's point, `VICTORY_BAKE_SERVED_EXACT`) A bake's pass covers its heap's queue
++    /// only as it took it: a write while it ran (after it took its due slots) is not covered, which the old marker (the
++    /// count after the pass) did cover; two heaps with the same count are not one; memory noted since, a slot left for
++    /// later that a pass would take now without another write, and another frame are not covered.
++    #[test]
++    fn a_bake_pass_covers_only_what_it_took() {
++        let (heap_a, heap_b) = (0xa000usize, 0xb000usize);
++        let (mut a, mut b) = (TextureQueue::default(), TextureQueue::default());
++        a.written(1, 5, 0, false);
++        // Left for later: due at frame 9 (as a write a table's draw is to upload first, or a look again).
++        a.written(2, 5, 9, false);
++        // The bake's pass in frame 5 takes heap A's slots due up to frame 7 (its horizon).
++        let (due, writes, next_due) = a.due_counted(7, 1 << 16);
++        assert_eq!((due.iter().map(|d| d.0).collect::<Vec<_>>(), writes, next_due), (vec![1], 2, 9));
++        // A write while the pass runs (the heaps' records round on the submitting thread); then the pass ends, all it
++        // took served.
++        a.written(3, 5, 0, false);
++        a.done(1, due[0].1);
++        let served = BakeServed { heap: heap_a, frame: 5, writes, next_due };
++        // The old marker was the count AFTER the pass: the next bake would go without a pass, slot 3 never uploaded.
++        let old_marker = a.writes + 1;
++        assert!(old_marker == a.writes + 1, "the old rule covers the write");
++        assert!(!served.covers(heap_a, 5, a.writes, false, 7), "slot 3 is due and was not served");
++        // The next bake's pass takes it; then, nothing new: covered.
++        let (due, writes, next_due) = a.due_counted(7, 1 << 16);
++        assert_eq!(due.iter().map(|d| d.0).collect::<Vec<_>>(), vec![3]);
++        a.done(3, due[0].1);
++        let served = BakeServed { heap: heap_a, frame: 5, writes, next_due };
++        assert!(served.covers(heap_a, 5, a.writes, false, 7));
++        // Two heaps with the very same count: heap B's own due slot is not covered by heap A's pass.
++        b.written(7, 5, 0, false);
++        b.written(8, 5, 0, false);
++        b.written(9, 5, 0, false);
++        assert_eq!(b.writes, a.writes);
++        assert!(!served.covers(heap_b, 5, b.writes, false, 7));
++        // Memory noted since: not covered.
++        assert!(!served.covers(heap_a, 5, a.writes, true, 7));
++        // The slot left for frame 9 comes due without another write: not covered once a pass would take it (its
++        // horizon reaches it), nor in another frame.
++        assert!(!served.covers(heap_a, 5, a.writes, false, 9));
++        assert!(!served.covers(heap_a, 6, a.writes, false, 8));
++        assert_eq!(a.due_counted(9, 1 << 16).0.iter().map(|d| d.0).collect::<Vec<_>>(), vec![2]);
++    }
++
++    /// (Engineer NT1, `VICTORY_TEX_MAP` / `VICTORY_TEX_KNOWN`) A queued slot says why it is due, and a slot looked at
++    /// again keeps the tells' generation of its print until it is written again.
++    #[test]
++    fn a_slot_says_why_it_is_due_and_keeps_its_print_generation() {
++        use crate::texmap::{W_LATER, W_MEMORY, W_PAGES, W_PARTLY, W_RECHECK, W_UNKNOWN, W_WRITTEN};
++        let mut q = TextureQueue::default();
++        q.written(1, 1, 0, false);
++        q.changed_by(2, 1, 2, W_PAGES);
++        q.changed(3, 1, 2);
++        q.written(4, 1, 0, false);
++        assert_eq!([q.why(1), q.why(2), q.why(3), q.why(99)], [W_WRITTEN, W_PAGES, W_MEMORY, W_UNKNOWN]);
++        let w = |q: &TextureQueue, i: u32| q.slots[&i].write;
++        q.recheck(1, w(&q, 1), 5, (0x1000, 4096), 7, 2, 1, 42);
++        assert_eq!(q.why(1), W_RECHECK + 2);
++        assert_eq!(q.checked_since(1), Some(((0x1000, 4096, 7, 2, 1), 42)));
++        assert_eq!(q.checked(1), Some((0x1000, 4096, 7, 2, 1)));
++        q.later(3, w(&q, 3), 2, 4);
++        assert_eq!(q.why(3), W_LATER);
++        q.partly(4, w(&q, 4), 3, 100);
++        assert_eq!(q.why(4), W_PARTLY);
++        // A recheck handed back with an old write number changes nothing.
++        q.recheck(2, w(&q, 2) + 100, 5, (0x2000, 4096), 9, 0, 1, 7);
++        assert_eq!(q.checked_since(2), None);
++        // Written again: out of the recheck chain, its generation forgotten.
++        q.written(1, 9, 9, false);
++        assert_eq!(q.why(1), W_WRITTEN);
++        assert_eq!(q.checked_since(1), None);
++        // Memory changed under it: the same.
++        let w1 = w(&q, 1);
++        q.recheck(1, w1, 12, (0x1000, 4096), 7, 0, 9, 50);
++        q.changed_by(1, 10, 11, W_MEMORY);
++        assert_eq!((q.why(1), q.checked_since(1)), (W_MEMORY, None));
++    }
++
+     /// (fxceless #927) The unsigned twin of a 16-bit float or signed format has its layout,
+     /// and only buffer views in such a format are shown as another view.
+     #[test]
+diff --git a/crates/victory-gpu/src/draw.rs b/crates/victory-gpu/src/draw.rs
+index ec9b5bf..b7c3218 100644
+--- a/crates/victory-gpu/src/draw.rs
++++ b/crates/victory-gpu/src/draw.rs
+@@ -282,6 +282,121 @@ const BAKE_AHEAD: [u64; 2] = [12, 2];
+ /// until something is new, the next bakes of the frame need no pass.
+ static BAKE_SERVED: AtomicU64 = AtomicU64::new(0);
+ 
++// ---- (Engineer NT1; an outside reviewer's point, `VICTORY_BAKE_SERVED_EXACT`) The bake's shortcut, exact ----------
++//
++// `BAKE_SERVED` above is the write count read AFTER the pass: a slot written while the pass ran (the heaps' records
++// round on the submitting thread) counts as served, and the next bake of the frame goes without a pass and reads a
++// slot never uploaded (its old view, or none: black, baked for good). It is also one number for every heap, each with
++// a count of its own. With `VICTORY_BAKE_SERVED_EXACT=1` (default off, follows `VICTORY_AB`) the shortcut is
++// `BakeServed`: the heap, the frame, the count taken under the queue's lock with the due slots, and the earliest due
++// frame of the slots left. Either way the bakes where the two rules differ are counted (`bake_served_line`).
++
++/// What the last bake's pass served whole ([`crate::descriptor::host::BakeServed`]); `None`: nothing (a pass that was
++/// not a bake's since, or one that did not serve all).
++static BAKE_COVERS: std::sync::Mutex<Option<crate::descriptor::host::BakeServed>> = std::sync::Mutex::new(None);
++
++thread_local! {
++    /// What this thread's bake pass took ([`State::heap_textures`]), for [`BAKE_COVERS`] if it serves it all.
++    static BAKE_TOOK: std::cell::Cell<Option<crate::descriptor::host::BakeServed>> = const { std::cell::Cell::new(None) };
++}
++
++/// The frame whose first bake pass took slots `BAKE_AHEAD[0]` frames ahead (later ones take `BAKE_AHEAD[1]`).
++static BAKE_AHEAD_FRAME: AtomicU64 = AtomicU64::new(u64::MAX);
++
++/// Whether the exact shortcut decides (`VICTORY_BAKE_SERVED_EXACT=1`, or its phases with `VICTORY_AB`).
++fn bake_served_exact() -> bool {
++    #[cfg(feature = "diagnostics")]
++    {
++        static B: std::sync::OnceLock<Option<u32>> = std::sync::OnceLock::new();
++        if let Some(bit) = *B.get_or_init(|| crate::ab::bit("VICTORY_BAKE_SERVED_EXACT")) {
++            return crate::ab::on(bit);
++        }
++    }
++    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
++    *ON.get_or_init(|| {
++        let on = std::env::var("VICTORY_BAKE_SERVED_EXACT").is_ok_and(|v| v.trim() == "1");
++        if on {
++            tracing::warn!(
++                "VICTORY_BAKE_SERVED_EXACT=1 (engineer NT1): a bake goes without its texture pass only if the last bake's pass of the same heap and frame served all it took, nothing was written or noted since it took its slots, and none it left is due by this bake's horizon"
++            );
++        }
++        on
++    })
++}
++
++/// Since the last line: bakes that could go without a pass (not the frame's first draw, exact bakes); of them the old
++/// rule let go without one; the exact one did; the old rule let go and the exact one would not (the reviewer's case),
++/// and why (another heap, another frame, a write or due slot since the slots were taken, a slot left now due), and
++/// the slots due by its horizon then (the old rule left them for after the bake).
++static BAKE_SHORT: [AtomicU64; 9] = [const { AtomicU64::new(0) }; 9];
++const BS_ASKED: usize = 0;
++const BS_OLD: usize = 1;
++const BS_EXACT: usize = 2;
++const BS_DIFFER: usize = 3;
++const BS_HEAP: usize = 4;
++const BS_FRAME: usize = 5;
++const BS_WRITES: usize = 6;
++const BS_LEFT: usize = 7;
++const BS_DUE: usize = 8;
++
++/// Whether a bake of `host` in `frame` goes without its texture pass (not the frame's first draw; exact bakes): by the
++/// old rule, or the exact one with `VICTORY_BAKE_SERVED_EXACT`; the two compared and counted.
++fn bake_pass_needless(host: &crate::descriptor::host::HostHeap, frame: u64) -> bool {
++    let (writes, noted) = host.texture_news();
++    let old = !noted && BAKE_SERVED.load(Ordering::Relaxed) == writes + 1;
++    let heap = std::ptr::from_ref(host) as usize;
++    let horizon = frame + BAKE_AHEAD[usize::from(BAKE_AHEAD_FRAME.load(Ordering::Relaxed) == frame)];
++    let covers = *BAKE_COVERS.lock().unwrap_or_else(|e| e.into_inner());
++    let exact = covers.is_some_and(|c| c.covers(heap, frame, writes, noted, horizon));
++    BAKE_SHORT[BS_ASKED].fetch_add(1, Ordering::Relaxed);
++    BAKE_SHORT[BS_OLD].fetch_add(u64::from(old), Ordering::Relaxed);
++    BAKE_SHORT[BS_EXACT].fetch_add(u64::from(exact), Ordering::Relaxed);
++    if old && !exact {
++        BAKE_SHORT[BS_DIFFER].fetch_add(1, Ordering::Relaxed);
++        let why = match covers {
++            None => BS_WRITES,
++            Some(c) if c.heap != heap => BS_HEAP,
++            Some(c) if c.frame != frame => BS_FRAME,
++            Some(c) if c.writes != writes => BS_WRITES,
++            Some(_) => BS_LEFT,
++        };
++        BAKE_SHORT[why].fetch_add(1, Ordering::Relaxed);
++        let (_, census, _, _) = host.texture_slots_due_counted(horizon, 0);
++        BAKE_SHORT[BS_DUE].fetch_add(census[1], Ordering::Relaxed);
++    }
++    if bake_served_exact() { exact } else { old }
++}
++
++/// No bake's pass covers anything any more (a pass that is not a bake's ran, or a bake's pass begins).
++fn bake_covers_nothing() {
++    *BAKE_COVERS.lock().unwrap_or_else(|e| e.into_inner()) = None;
++}
++
++/// The bakes' shortcut compared, a line a second when there were bakes that could go without a pass.
++pub(crate) fn bake_served_line() {
++    if BAKE_SHORT[BS_ASKED].load(Ordering::Relaxed) == 0 {
++        return;
++    }
++    let n: [u64; 9] = std::array::from_fn(|i| BAKE_SHORT[i].swap(0, Ordering::Relaxed));
++    #[cfg(feature = "diagnostics")]
++    let bits = crate::ab::bits();
++    #[cfg(not(feature = "diagnostics"))]
++    let bits = 0;
++    tracing::info!(
++        "bake shortcut (VICTORY_BAKE_SERVED_EXACT) ab={bits} exact={}: asked={} old_skips={} exact_skips={} old_only={} (another heap {}, another frame {}, written since taken {}, left slot due {}) due_slots_then={}",
++        if bake_served_exact() { "on" } else { "off" },
++        n[BS_ASKED],
++        n[BS_OLD],
++        n[BS_EXACT],
++        n[BS_DIFFER],
++        n[BS_HEAP],
++        n[BS_FRAME],
++        n[BS_WRITES],
++        n[BS_LEFT],
++        n[BS_DUE],
++    );
++}
++
+ /// Free-threaded wrapper around a reusable upload-only [`HostList`] protected
+ /// by [`BAKE_UPLOAD`]. D3D12 command allocators, lists, and retained COM
+ /// resources are free-threaded when externally synchronized.
+@@ -5333,14 +5448,11 @@ impl State {
+                 let mut sync = BakeSync { publish: Vec::new(), keep: Vec::new() };
+                 crate::texture::BAKING.set(exact);
+                 self.flush_for_bake(bake_list, host, Some(&mut sync));
++                // (Engineer NT1, `VICTORY_TEX_MAP=1`) The bake's parts timed: flush, pass, the card's run.
++                let flushed = began.elapsed();
+                 let left = bake_ms.saturating_sub(BAKED_MS.load(Ordering::Relaxed));
+-                let run_pass = left > 0
+-                    && (first
+-                        || !exact
+-                        || {
+-                            let (writes, noted) = host.texture_news();
+-                            noted || BAKE_SERVED.load(Ordering::Relaxed) != writes + 1
+-                        });
++                // (Engineer NT1, `VICTORY_BAKE_SERVED_EXACT`) The old rule or the exact one, compared either way.
++                let run_pass = left > 0 && (first || !exact || !bake_pass_needless(host, frame));
+                 let mut served = false;
+                 if run_pass {
+                     let n = EARLY_TEXTURE_PASSES[1].fetch_add(1, Ordering::Relaxed) + 1;
+@@ -5356,11 +5468,14 @@ impl State {
+                         );
+                     }
+                     BAKE_SERVED.store(0, Ordering::Relaxed);
++                    bake_covers_nothing();
++                    BAKE_TOOK.set(None);
+                     PASS_BUDGET.set(Some((left, 2 << 30, true)));
+                     served = self.heap_textures(bake_list, heap, host, Some(&mut sync));
+                     PASS_BUDGET.set(None);
+                 }
+                 crate::texture::BAKING.set(false);
++                let passed = began.elapsed();
+                 if bake_list.has_recorded_work() {
+                     let _sent = crate::timeline::span("translate: a bake's uploads run on the card, waited for");
+                     bake_list.close();
+@@ -5369,6 +5484,7 @@ impl State {
+                 } else if !sync.publish.is_empty() {
+                     crate::host::settle_for_fence();
+                 }
++                crate::texmap::bake_end(flushed, passed, began.elapsed(), sync.publish.len());
+                 for (index, handle, key) in sync.publish {
+                     let _ = host.publish_uploaded_slot(index, handle, key);
+                 }
+@@ -5377,6 +5493,10 @@ impl State {
+                 drop(sync.keep);
+                 if run_pass && served && exact {
+                     BAKE_SERVED.store(host.texture_news().0 + 1, Ordering::Relaxed);
++                    // (NT1) What the pass took, as it took it.
++                    if let Some(took) = BAKE_TOOK.take() {
++                        *BAKE_COVERS.lock().unwrap_or_else(|e| e.into_inner()) = Some(took);
++                    }
+                 }
+                 BAKED_MS.fetch_add(began.elapsed().as_millis() as u64, Ordering::Relaxed);
+                 return;
+@@ -5389,11 +5509,8 @@ impl State {
+             if left == 0 {
+                 return;
+             }
+-            if !first && exact {
+-                let (writes, noted) = host.texture_news();
+-                if !noted && BAKE_SERVED.load(Ordering::Relaxed) == writes + 1 {
+-                    return;
+-                }
++            if !first && exact && bake_pass_needless(host, frame) {
++                return;
+             }
+             EARLY_TEXTURE_PASSES[1].fetch_add(1, Ordering::Relaxed);
+             PASS_BUDGET.set(Some((left, 2 << 30, true)));
+@@ -5519,6 +5636,9 @@ impl State {
+         }
+         // (Engineer D1, `VICTORY_TEX_AHEAD_SPLIT=1`) Time per step of a long pass.
+         let mut split = crate::tex_ahead::Split::begin();
++        // (Engineer NT1, `VICTORY_TEX_MAP=1`; an outside reviewer's point) The whole call, from here: the queue's upkeep
++        // and the choice of due slots below run before the pass's own clock (`began`) starts.
++        let whole = std::time::Instant::now();
+         let memory = crate::host::host().and_then(|h| h.video_memory());
+         // `VICTORY_TEXTURE_STAGE_MB` sets it: a backlog of tens of thousands of
+         // textures (a scene's first minutes) then drains in fewer frames.
+@@ -5593,15 +5713,24 @@ impl State {
+             host.texture_slots_waiting(frame);
+         }
+         let required = PASS_BUDGET.get().is_some_and(|(_, _, bake)| bake);
+-        let (mut due, census) = host.texture_slots_due(frame, if baking { 1 << 16 } else { 4096 });
++        // (Engineer NT1, `VICTORY_BAKE_SERVED_EXACT`) A bake's pass takes the queue's write count with its due slots,
++        // under the same lock, and the earliest due frame of those it leaves ([`BAKE_TOOK`]).
++        let (mut due, census, took_writes) = if baking {
++            let (due, census, writes, _) = host.texture_slots_due_counted(frame, 1 << 16);
++            (due, census, writes)
++        } else {
++            let (due, census) = host.texture_slots_due(frame, 4096);
++            (due, census, 0)
++        };
+         // (Those that are due later after all that are due.)
+         let on_time = due.len();
+         if baking {
+             let known: std::collections::HashSet<u32> = due.iter().map(|&(index, _)| index).collect();
+-            static AHEAD: AtomicU64 = AtomicU64::new(u64::MAX);
+-            let again = AHEAD.swap(frame, Ordering::Relaxed) == frame;
+-            let (ahead, _) = host.texture_slots_due(frame + BAKE_AHEAD[usize::from(again)], 1 << 16);
++            let again = BAKE_AHEAD_FRAME.swap(frame, Ordering::Relaxed) == frame;
++            let (ahead, _, _, next_due) = host.texture_slots_due_counted(frame + BAKE_AHEAD[usize::from(again)], 1 << 16);
+             due.extend(ahead.into_iter().filter(|(index, _)| !known.contains(index)));
++            let heap = std::ptr::from_ref(host) as usize;
++            BAKE_TOOK.set(Some(crate::descriptor::host::BakeServed { heap, frame, writes: took_writes, next_due }));
+         }
+         HEAP_TEXTURES_WAITING.store(census[0], Ordering::Relaxed);
+         for (count, now) in HEAP_TEXTURES_QUEUE.iter().zip(census) {
+@@ -5655,6 +5784,13 @@ impl State {
+             }
+             None => (span, per_frame),
+         };
++        // (Engineer NT1, `VICTORY_TEX_PASS_MS`) The pass inside this list stops after that many ms (not a bake's):
++        // the rest stays due for the next frames' passes.
++        let bound = if sync.is_none() && !baking && !required { crate::texknown::pass_ms() } else { None };
++        let span = match bound {
++            Some(ms) => span.min(std::time::Duration::from_millis(ms)),
++            None => span,
++        };
+         // Apply the shared frame ceiling after early-pass and catch-up budgets.
+         // A bake samples its inputs immediately and cannot retry that draw.
+         let bytes_at_most = if required || asked.is_some() {
+@@ -5666,8 +5802,13 @@ impl State {
+         };
+ 
+         let began = std::time::Instant::now();
++        // (Engineer NT1, `VICTORY_TEX_MAP=1`) A long pass is logged with what its slots took, and the upkeep before it.
++        crate::texmap::pass_begin(began.duration_since(whole));
++        // (NT1, `VICTORY_TEX_AT_COPY`) The heap whose placed textures our copies' worker looks up.
++        crate::texknown::view_heap(std::ptr::from_ref(heap) as usize);
+         if sync.is_none() {
+             BAKE_SERVED.store(0, Ordering::Relaxed);
++            bake_covers_nothing();
+         }
+         let mut served = true;
+         split.lap(crate::tex_ahead::UPKEEP);
+@@ -5684,9 +5825,18 @@ impl State {
+             let ran = began.elapsed();
+             if SPENT.load(Ordering::Relaxed) >= bytes_at_most || ran > span {
+                 served = false;
++                if bound.is_some() && ran > span {
++                    crate::texknown::pass_cut(due.len() - pos);
++                }
+                 break;
+             }
+             walked = pos + 1;
++            // (Engineer NT1, `VICTORY_TEX_MAP=1`) Why this slot is due, and what comes of it (counted when dropped); the
++            // frame it was put in the queue, and (below) its memory, for a first sight's count.
++            let (slot_why, slot_written) =
++                if crate::texmap::on() { host.texture_slot_why(index) } else { (crate::texmap::W_UNKNOWN, 0) };
++            let mut slot = crate::texmap::Slot::begin(slot_why);
++            let mut slot_span: Option<(u64, u64)> = None;
+             if prints_ahead && pos.is_multiple_of(crate::tex_ahead::CHUNK) {
+                 chunk = crate::tex_ahead::prepare(host, pos, &due[pos..due.len().min(pos + crate::tex_ahead::CHUNK)]);
+                 split.lap(crate::tex_ahead::PREP);
+@@ -5722,25 +5872,55 @@ impl State {
+             let mut again_in = RECHECK_FRAMES[0];
+             // (C3) Why an upload recorded below happens (`texture::cause`).
+             let mut cause = crate::texture::cause::OTHER;
+-            if let Some((at, len, print, looks, uploaded)) = host.texture_slot_checked(index) {
+-                let now = crate::tex_ahead::print(&chunk, prints_ahead, pos, index, at, len, print);
++            if let Some(((at, len, print, looks, uploaded), since)) = host.texture_slot_checked_since(index) {
++                // (Engineer NT1, `VICTORY_TEX_KNOWN`) Memory the title keeps GPU-only with no write of ours told over
++                // it since the print was read: the same (`1`: not printed; `check`: printed and compared).
++                use crate::texknown as tk;
++                let known_mode = tk::mode();
++                let known = if known_mode != 0 {
++                    let known = tk::rule(at as usize, len as usize, since);
++                    tk::asked(tk::SITE_RECHECK, known, len.min(48 << 10) as usize);
++                    known
++                } else {
++                    tk::Known::No
++                };
++                let skip = known_mode == 1 && known == tk::Known::Quiet;
++                let now = if skip { print } else { crate::tex_ahead::print(&chunk, prints_ahead, pos, index, at, len, print) };
+                 split.lap(crate::tex_ahead::RECHECK);
++                if !skip {
++                    // (NT1) The print's bytes (all of it up to 48 KiB, else 3 x 16 KiB), by memory class.
++                    slot.bytes(len.min(48 << 10));
++                    crate::texmap::memory(at as usize, len.min(48 << 10) as usize, now != print);
++                }
++                if known_mode == 2 && known == tk::Known::Quiet && print != tk::UNPRINTED {
++                    tk::checked(tk::SITE_RECHECK, false, now != print, at as usize, len as usize, since);
++                }
+                 if now == print {
+                     HEAP_TEXTURES_RECHECKED[0].fetch_add(1, Ordering::Relaxed);
+                     match RECHECK_FRAMES.get(usize::from(looks) + 1) {
+-                        Some(wait) => {
+-                            host.texture_slot_recheck(index, write, frame + wait, (at, len), print, looks + 1, uploaded)
+-                        }
++                        Some(wait) => host.texture_slot_recheck(
++                            index,
++                            write,
++                            frame + wait,
++                            (at, len),
++                            print,
++                            looks + 1,
++                            uploaded,
++                            since,
++                        ),
+                         None => host.texture_slot_done(index, write, None),
+                     }
++                    slot.end(crate::texmap::O_RECHECK_SAME);
+                     continue;
+                 }
+                 if recheck_soon() {
+                     again_in = 1;
+                 }
+                 cause = crate::texture::cause::CHANGED;
+-                let n = HEAP_TEXTURES_RECHECKED[1].fetch_add(1, Ordering::Relaxed);
+-                if n < 200 || n.is_multiple_of(1000) {
++                // (NT1) A print the rule had left out, now that a write of ours was told: no such news.
++                let unprinted = print == tk::UNPRINTED;
++                let n = if unprinted { u64::MAX } else { HEAP_TEXTURES_RECHECKED[1].fetch_add(1, Ordering::Relaxed) };
++                if !unprinted && (n < 200 || n.is_multiple_of(1000)) {
+                     // Whether its pages are the title's at other addresses
+                     // too: what is written there is told of there alone.
+                     let elsewhere = crate::inplace::shown_elsewhere(at as usize & !0xffff, (at + len) as usize);
+@@ -5768,6 +5948,7 @@ impl State {
+                 let address = u64::from(desc[10]) | u64::from(desc[11]) << 32;
+                 let first = crate::resource::first_mip(&desc);
+                 let len = crate::resource::placed_bytes_from(&resource, first).unwrap_or(1);
++                slot_span = Some((address, len));
+                 let mapped = crate::texture::mapped_bytes(address as *const u8, len as usize);
+                 if mapped == 0 {
+                     HEAP_TEXTURES_AWAY.fetch_add(1, Ordering::Relaxed);
+@@ -5775,6 +5956,7 @@ impl State {
+                     host.texture_slot_gone(index);
+                     host.texture_slot_later(index, write, frame, most);
+                     split.lap(crate::tex_ahead::MAPPED);
++                    slot.end(crate::texmap::O_UNMAPPED);
+                     continue;
+                 }
+                 host.texture_slot_here(index);
+@@ -5784,6 +5966,7 @@ impl State {
+                         HEAP_TEXTURES_PARTLY[0].fetch_add(1, Ordering::Relaxed);
+                         host.texture_slot_later(index, write, frame, most);
+                         split.lap(crate::tex_ahead::MAPPED);
++                        slot.end(crate::texmap::O_NO_MORE);
+                         continue;
+                     }
+                     if !crate::texture::committed(address as *const u8, 1) {
+@@ -5802,6 +5985,7 @@ impl State {
+                 && !crate::resource::title_fills(object as This)
+             {
+                 host.texture_slot_done(index, write, None);
++                slot.end(crate::texmap::O_HOSTS);
+                 continue;
+             }
+             split.lap(crate::tex_ahead::OBJECT);
+@@ -5823,6 +6007,7 @@ impl State {
+                     && heap.handle(index).is_some_and(|handle| host.texture_slot_made_from(index, handle));
+                 if !has_its_texture {
+                     refused += 1;
++                    slot.end(crate::texmap::O_REFUSED);
+                     if full_card_pass() {
+                         // Held back for the frames of about four seconds
+                         // (`most`), or until the card has room; the pass
+@@ -5850,6 +6035,7 @@ impl State {
+             // before mirroring a slot to an unuploaded texture.
+             if !crate::residency::admit_texture_pass(required) {
+                 served = false;
++                slot.end(crate::texmap::O_STOP);
+                 break;
+             }
+             split.lap(crate::tex_ahead::ROOM);
+@@ -5889,6 +6075,7 @@ impl State {
+             let placed = view.as_ref().and_then(crate::descriptor::host::placed_texture);
+             if crate::residency::upload_refused() {
+                 served = false;
++                slot.end(crate::texmap::O_STOP);
+                 break;
+             }
+             let resource = match placed.as_ref().or(view.as_ref()) {
+@@ -5896,6 +6083,7 @@ impl State {
+                 _ => {
+                     at_once();
+                     host.texture_slot_done(index, write, None);
++                    slot.end(crate::texmap::O_NO_VIEW);
+                     continue;
+                 }
+             };
+@@ -5909,10 +6097,13 @@ impl State {
+                 crate::tex_ahead::sub_count(crate::tex_ahead::O_HOST_COPY_NEW, 1);
+             }
+             split.lap(crate::tex_ahead::DIAG);
++            // (NT1, `VICTORY_TEX_MAP=1`) A first sight: no host copy before this pass makes one.
++            let fresh_before = crate::texmap::on() && crate::resource::made_copy(resource).is_none();
+             let texture = crate::resource::host_resource(resource);
+             split.lap(if new_copy { crate::tex_ahead::HOST_TEXTURE_NEW } else { crate::tex_ahead::HOST_TEXTURE });
+             if crate::residency::upload_refused() {
+                 served = false;
++                slot.end(crate::texmap::O_STOP);
+                 break;
+             }
+             let title_fills = texture.is_some_and(crate::texture::title_written);
+@@ -5920,6 +6111,7 @@ impl State {
+                 at_once();
+                 // a render target, a depth or unordered access texture: the host's own
+                 host.texture_slot_done(index, write, None);
++                slot.end(crate::texmap::O_NOT_TITLE);
+                 continue;
+             }
+             // A texture that has a staging buffer now is one draws read
+@@ -5968,12 +6160,15 @@ impl State {
+                 match memory {
+                     Some((at, len)) => {
+                         // (Engineer D2) Off: `texture::fingerprint`, as before.
+-                        let print = par.print(at, len);
++                        // (Engineer NT1, `VICTORY_TEX_KNOWN`) With the tells' generation it is read at.
++                        let (print, since) = crate::texknown::new_print(at, len, || par.print(at, len));
+                         split.lap(crate::tex_ahead::NEW_PRINT);
+-                        host.texture_slot_recheck(index, write, frame + again_in, (at, len), print, 0, frame);
++                        slot.bytes(len.min(48 << 10));
++                        host.texture_slot_recheck(index, write, frame + again_in, (at, len), print, 0, frame, since);
+                     }
+                     None => host.texture_slot_done(index, write, again),
+                 }
++                slot.end(crate::texmap::O_SAME);
+                 continue;
+             }
+             // The first upload of a texture no list has used: on a queue of
+@@ -5993,8 +6188,19 @@ impl State {
+                     crate::texture::ahead::send(job);
+                 }
+             }
++            match &ahead {
++                Some(crate::texture::ahead::Taken::New(_)) => {
++                    slot.end(crate::texmap::O_AHEAD);
++                    if fresh_before && let Some((at, len)) = slot_span {
++                        crate::texmap::first_sight(true, at, len, slot_written);
++                    }
++                }
++                Some(crate::texture::ahead::Taken::Known(_)) => slot.end(crate::texmap::O_AHEAD_KNOWN),
++                None => {}
++            }
+             if ahead.is_none() && crate::residency::upload_refused() {
+                 served = false;
++                slot.end(crate::texmap::O_STOP);
+                 break;
+             }
+             let late = late && ahead.is_none();
+@@ -6011,6 +6217,13 @@ impl State {
+                 split.lap(crate::tex_ahead::UPLOAD);
+                 crate::texture::cause::NEXT.set(crate::texture::cause::OTHER);
+                 crate::texture::PICKING.set(None);
++                // (NT1) An upload recorded: what kind, by the look before it.
++                if let Some(out) = crate::texmap::upload_outcome() {
++                    slot.end(out);
++                    if out == crate::texmap::O_UP_NEW && fresh_before && let Some((at, len)) = slot_span {
++                        crate::texmap::first_sight(false, at, len, slot_written);
++                    }
++                }
+             }
+             // A failed or deferred staging allocation leaves this slot due.
+             // Publishing it or marking it served would lose the only retry for
+@@ -6019,6 +6232,7 @@ impl State {
+                 && (crate::residency::take_staging_deferred() || crate::residency::upload_refused())
+             {
+                 served = false;
++                slot.end(crate::texmap::O_STOP);
+                 break;
+             }
+             if let (Some(sync), Some(key), Some(handle)) = (sync.as_deref_mut(), bake_key, heap.handle(index)) {
+@@ -6082,6 +6296,7 @@ impl State {
+                 // detile and upload all of it once more.
+                 HEAP_TEXTURES_TABLED.fetch_add(1, Ordering::Relaxed);
+                 host.texture_slot_done(index, write, again);
++                slot.end(crate::texmap::O_TABLED);
+                 continue;
+             }
+             split.lap(crate::tex_ahead::STAGED);
+@@ -6115,12 +6330,14 @@ impl State {
+             HEAP_TEXTURE_BYTES.fetch_add(bytes, Ordering::Relaxed);
+             HEAP_TEXTURES.fetch_add(1, Ordering::Relaxed);
+             split.lap(crate::tex_ahead::AFTER_UPLOAD);
++            slot.bytes(bytes);
+             match memory {
+                 // Whole and uploaded: looked at again (see above).
+                 Some((at, len)) => {
+-                    let print = crate::texture::fingerprint(at, len);
++                    // (Engineer NT1, `VICTORY_TEX_KNOWN`) With the tells' generation it is read at.
++                    let (print, since) = crate::texknown::new_print(at, len, || crate::texture::fingerprint(at, len));
+                     split.lap(crate::tex_ahead::NEW_PRINT);
+-                    host.texture_slot_recheck(index, write, frame + again_in, (at, len), print, 0, frame);
++                    host.texture_slot_recheck(index, write, frame + again_in, (at, len), print, 0, frame, since);
+                 }
+                 None => host.texture_slot_done(index, write, again),
+             }
+@@ -6141,6 +6358,7 @@ impl State {
+             Some((_, _, true)) => "bake pass",
+         };
+         split.end(pass, frame, due.len(), walked, prints_ahead, crate::tex_par::name(par_mode));
++        crate::texmap::pass_end(pass, began.elapsed(), whole.elapsed(), due.len(), walked, served);
+         if prints_ahead {
+             crate::tex_ahead::line();
+         }
+diff --git a/crates/victory-gpu/src/host.rs b/crates/victory-gpu/src/host.rs
+index 48c7e6b..330a460 100644
+--- a/crates/victory-gpu/src/host.rs
++++ b/crates/victory-gpu/src/host.rs
+@@ -492,6 +492,13 @@ pub(crate) fn submissions() -> (u64, u64) {
+     (STARTED.load(Ordering::Acquire), FINISHED.load(Ordering::Acquire))
+ }
+ 
++/// (Engineer NT1, `VICTORY_TEX_LISTED_CARD`) The host fence's value the card has reached: the submissions (by the
++/// value signalled behind them) it has finished. 0 without a host.
++pub(crate) fn card_finished() -> u64 {
++    // SAFETY: a plain query of our fence.
++    host().map_or(0, |h| unsafe { h.fence.GetCompletedValue() })
++}
++
+ /// Drops `object` once every submission running now has finished: at once
+ /// if none is.
+ pub(crate) fn retire<T: 'static>(object: T) {
+@@ -2936,6 +2943,9 @@ struct Deferred {
+     /// (Round 20b) GPU writes the list's shaders and copies declare over copies in the card's memory: copy, address,
+     /// bytes, whether to the copy's end (a root UAV); marked card unknown when the list's submission is prepared.
+     card_unknown: Vec<(std::sync::Arc<crate::shadow::Shadow>, usize, usize, bool)>,
++    /// (Engineer NT1, `VICTORY_TEX_LISTED_CARD`) Uploads ahead the list left its textures' first uploads to: its
++    /// submission waits for their copies on the card ([`crate::texture::ahead::queue_waits`]).
++    ahead_waits: Vec<std::sync::Arc<crate::texture::ahead::Job>>,
+     /// (Engineer F, `VICTORY_LIST_BUFFER_POOL`) Buffers of `uploads` and `backs` that go to the pool when this is
+     /// dropped (declared last: they go after the other holds on them).
+     pooled: Vec<crate::listpool::Held>,
+@@ -3008,6 +3018,8 @@ impl Deferred {
+             budget_zeroed: _,
+             indirect_readable: _,
+             card_unknown,
++            // (Go with the old one: the jobs are let go.)
++            ahead_waits: _,
+             // (Go with the old one's drop, after its `uploads` and `backs`.)
+             pooled: _,
+         } = self;
+@@ -3071,6 +3083,7 @@ impl Deferred {
+             budget_zeroed,
+             indirect_readable,
+             card_unknown,
++            ahead_waits,
+             pooled,
+         } = self;
+         #[cfg(feature = "diagnostics")]
+@@ -3099,6 +3112,7 @@ impl Deferred {
+             && !*budget_zeroed
+             && *indirect_readable == 0
+             && card_unknown.is_empty()
++            && ahead_waits.is_empty()
+             && pooled.is_empty()
+     }
+ }
+@@ -7268,6 +7282,14 @@ impl Host {
+         // The slots that waited for a texture's host copy, before the
+         // lists that may read them run.
+         crate::descriptor::make_waiting();
++        // (Engineer NT1, `VICTORY_TEX_LISTED_CARD`) Uploads ahead the lists left their textures' first uploads to:
++        // the queue waits for their copies on the card, before any of the lists (whose value is the next).
++        let ahead_waits: Vec<std::sync::Arc<crate::texture::ahead::Job>> =
++            runs.iter().flat_map(|list| list.deferred().ahead_waits.clone()).collect();
++        if !ahead_waits.is_empty() {
++            crate::texture::ahead::order_check();
++            crate::texture::ahead::queue_waits(&self.queue, &ahead_waits, *submitted + 1);
++        }
+         #[cfg(feature = "diagnostics")]
+         split.part(15);
+         let prepared = std::time::Instant::now();
+@@ -7407,6 +7429,10 @@ impl Host {
+             let _ = (i, started);
+         }
+         let _ = &firsts;
++        // (Engineer NT1, `VICTORY_TEX_LISTED_CARD`) Waited for: the copies its lists waited for must have run (exact).
++        if !ahead_waits.is_empty() {
++            crate::texture::ahead::order_check();
++        }
+         // (Round 27, `VICTORY_WC_INPLACE=verify`) Waited for: the card has run it.
+         crate::wcinplace::card_done(this_submission);
+         FINISHED.store(this_submission, Ordering::Release);
+@@ -9216,6 +9242,18 @@ impl HostList {
+         self.deferred().copies.push(Step::Texture(staging));
+     }
+ 
++    /// (Engineer NT1, `VICTORY_TEX_LISTED_CARD`) The list left a texture's first upload to `job`, an upload ahead
++    /// on the copy queue: its submission waits for that copy on the card ([`crate::texture::ahead::queue_waits`]).
++    pub(crate) fn wait_ahead(&self, job: std::sync::Arc<crate::texture::ahead::Job>) {
++        self.deferred().ahead_waits.push(job);
++    }
++
++    /// (NT1) How many uploads ahead the list's submission waits for ([`HostList::wait_ahead`]).
++    #[cfg(test)]
++    pub(crate) fn ahead_waits(&self) -> usize {
++        self.deferred().ahead_waits.len()
++    }
++
+     /// A copy source owned exclusively by this list until reset after its
+     /// last execution. A different list can prepare its movie plane concurrently.
+     pub(crate) fn plane_upload(
+@@ -11646,6 +11684,10 @@ pub(crate) fn copy_mapped(dst: *mut u8, src: *const u8, len: usize, title_dst: b
+         crate::knownwrites::note(crate::knownwrites::SRC_OUR_COPY, dst as usize, len);
+         // (Engineer T, `VICTORY_TEX_TOLD`) And textures told after the bytes (`writing` above tells before them).
+         crate::textold::told(dst as usize, len, crate::textold::S_OURS);
++        // (Engineer NT1, `VICTORY_TEX_AT_COPY`) First sights filled by this copy: their upload starts now.
++        if whole {
++            crate::texknown::copied(dst as usize, len);
++        }
+     }
+     #[cfg(feature = "diagnostics")]
+     crate::copystat::add(crate::copystat::C::MoveUs, moved.elapsed().as_micros() as u64);
+@@ -11671,6 +11713,8 @@ pub(crate) fn copy_mapped(dst: *mut u8, src: *const u8, len: usize, title_dst: b
+     // (Engineer T) As above, after the pieces.
+     if title_dst {
+         crate::textold::told(dst as usize, len, crate::textold::S_OURS);
++        // (Engineer NT1, `VICTORY_TEX_AT_COPY`) As above.
++        crate::texknown::copied(dst as usize, len);
+     }
+     #[cfg(feature = "diagnostics")]
+     crate::copystat::add(crate::copystat::C::SparseUs, sparse.elapsed().as_micros() as u64);
+@@ -12207,6 +12251,8 @@ impl Meter {
+         let frame_draws = drawn.saturating_sub(self.previous_present_drawn);
+         self.previous_present_drawn = drawn;
+         crate::frame::PRESENTED_DRAWS.store(frame_draws.min(u64::from(u32::MAX)) as u32, Ordering::Relaxed);
++        // (Engineer NT1, `VICTORY_TEX_LISTED_CARD`) The order check of lists' waits on the card, each present.
++        crate::texture::ahead::order_check();
+         self.frames += 1;
+         #[cfg(feature = "diagnostics")]
+         {
+@@ -12260,6 +12306,14 @@ impl Meter {
+         // (Engineer T) Textures told: the census, the verify and the told path's counts.
+         crate::textold::line(frames);
+         crate::textold::unmap_line(frames);
++        // (Engineer NT1, `VICTORY_TEX_MAP=1`) The texture work by path and cause, a line a second.
++        crate::texmap::line();
++        // (Engineer NT1, `VICTORY_TEX_LISTED_CARD`) Lists' waits for uploads ahead: on the threads, on the card.
++        crate::texture::ahead::card_line(frames);
++        // (Engineer NT1, `VICTORY_BAKE_SERVED_EXACT`) The bakes' shortcut, the old rule against the exact one.
++        crate::draw::bake_served_line();
++        // (Engineer NT1, `VICTORY_TEX_KNOWN`) What the rule left out and the checks it was compared with, every 5 s.
++        crate::texknown::line();
+         #[cfg(feature = "diagnostics")]
+         crate::texrace::line(frames);
+         // (Engineer T) The lock windows' log (`VICTORY_LOCK_TELL`).
+diff --git a/crates/victory-gpu/src/lib.rs b/crates/victory-gpu/src/lib.rs
+index e942472..25f832f 100644
+--- a/crates/victory-gpu/src/lib.rs
++++ b/crates/victory-gpu/src/lib.rs
+@@ -172,6 +172,12 @@ mod texback;
+ // (Engineer T) VICTORY_TEX_TOLD=verify|1: textures told changed at the write, not discovered.
+ #[cfg(windows)]
+ mod textold;
++// (Engineer NT1) VICTORY_TEX_MAP=1: the texture work by path and cause; VICTORY_TEX_KNOWN: checks left out where the
++// write is known.
++#[cfg(windows)]
++mod texmap;
++#[cfg(windows)]
++mod texknown;
+ // (Engineer T) VICTORY_WC_TEXTURE_RACE=1: the in-place arena's uploads over card texels and reads ahead of their bytes.
+ #[cfg(all(windows, feature = "diagnostics"))]
+ mod texrace;
+diff --git a/crates/victory-gpu/src/pool.rs b/crates/victory-gpu/src/pool.rs
+index 25202f8..8127fcb 100644
+--- a/crates/victory-gpu/src/pool.rs
++++ b/crates/victory-gpu/src/pool.rs
+@@ -29,6 +29,8 @@ use windows::core::{GUID, HRESULT, IUnknown, Interface};
+ mod pages;
+ pub(crate) use pages::ready_on as pages_ready;
+ pub(crate) use pages::adopt as pages_adopt;
++/// (Engineer NT1, `VICTORY_TEX_HEAPS_AHEAD`) The heaps made ahead, for the `texture listed` line.
++pub(crate) use pages::heaps_ahead_text;
+ 
+ /// Bytes of a block; pieces of more than half of one are not pooled (with
+ /// blocks made ahead, [`ahead`]: of more than one).
+diff --git a/crates/victory-gpu/src/pool/pages.rs b/crates/victory-gpu/src/pool/pages.rs
+index 6c3fc0f..72d4d55 100644
+--- a/crates/victory-gpu/src/pool/pages.rs
++++ b/crates/victory-gpu/src/pool/pages.rs
+@@ -247,36 +247,30 @@ impl Pages {
+         }
+     }
+ 
+-    fn make(&mut self, device: &ID3D12Device, now: u64, ripe: Ripe) -> Option<usize> {
++    /// A new heap, made on this thread; `ahead`: one made ahead of need (else one the pages asked for need).
++    fn make(&mut self, device: &ID3D12Device, now: u64, ripe: Ripe, ahead: bool) -> Option<usize> {
+         if now < self.retry_at {
+             return None;
+         }
+-        let desc = D3D12_HEAP_DESC {
+-            SizeInBytes: HEAP_BYTES,
+-            Properties: D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
+-            Alignment: 0,
+-            Flags: D3D12_HEAP_FLAG_ALLOW_ONLY_NON_RT_DS_TEXTURES | crate::host::not_resident(),
+-        };
+-        let mut heap: Option<ID3D12Heap> = None;
+-        // (Engineer S1, `VICTORY_CRIT_PIECES`) Named in the trace when long.
+-        let making = crate::timeline::span("a resource made: heap of texture pages");
+-        // SAFETY: plain creation.
+-        if let Err(e) = unsafe { device.CreateHeap(&desc, &mut heap) } {
+-            crate::residency::allocation_error(&e);
+-            tracing::warn!(error = %e, "no heap of texture pages");
+-        }
+-        let heap = heap.filter(|h| {
+-            crate::host::resident(device, h).and_then(|()| crate::host::mapped(device)).is_ok()
+-        });
+-        making.end();
++        // (Engineer NT1, `VICTORY_TEX_HEAPS_AHEAD`) Timed: on this thread, under the pages' lock.
++        let began = std::time::Instant::now();
++        let heap = new_heap(device);
++        let (n, us) = if ahead { (A_INLINE, A_INLINE_US) } else { (A_NEEDED, A_NEEDED_US) };
++        AHEAD[n].fetch_add(1, Ordering::Relaxed);
++        AHEAD[us].fetch_add(began.elapsed().as_micros() as u64, Ordering::Relaxed);
+         let Some(heap) = heap else {
+             self.retry_at = now + 500;
+             return None;
+         };
++        Some(self.add(heap, ripe.started))
++    }
++
++    /// A new heap `heap`, made when submission `made` was the newest begun ([`Ripe`]): its place.
++    fn add(&mut self, heap: ID3D12Heap, made: u64) -> usize {
+         crate::host::name(&heap, || "texture pages (a heap of 64 MiB)".into());
+         MADE[M_HEAPS].fetch_add(1, Ordering::Relaxed);
+-        let fresh = Heap { heap, free: Free::whole(), made: ripe.started, emptying: false };
+-        Some(match self.heaps.iter().position(Option::is_none) {
++        let fresh = Heap { heap, free: Free::whole(), made, emptying: false };
++        match self.heaps.iter().position(Option::is_none) {
+             Some(i) => {
+                 self.heaps[i] = Some(fresh);
+                 i
+@@ -285,7 +279,7 @@ impl Pages {
+                 self.heaps.push(Some(fresh));
+                 self.heaps.len() - 1
+             }
+-        })
++        }
+     }
+ 
+     /// `want` pages: from ripe heaps, lowest first, then unripe ones (the
+@@ -300,7 +294,7 @@ impl Pages {
+             if cap.over(blocks_since(self.count())) {
+                 return None;
+             }
+-            self.make(device, now, ripe)?;
++            self.make(device, now, ripe, false)?;
+         }
+         // (V7) The fullest ripe heap that holds all of them; else ripe heaps
+         // fullest first (sparse heaps are left to empty); then unripe ones,
+@@ -342,14 +336,160 @@ impl Pages {
+         if self.empty() < ripe.ahead {
+             if cap.over(blocks_since(self.count()) + 1) {
+                 MADE[M_AHEAD_HELD].fetch_add(1, Ordering::Relaxed);
++            } else if heaps_ahead_apart() {
++                // (Engineer NT1, `VICTORY_TEX_HEAPS_AHEAD`) By the heaps' own thread, outside this lock.
++                ask_heap_ahead(now >= self.retry_at);
+             } else {
+-                self.make(device, now, ripe);
++                self.make(device, now, ripe, true);
+             }
+         }
+         Some(runs)
+     }
+ }
+ 
++/// A heap of pages, made and resident (without the lock: nothing of the pages is touched). `None`: refused.
++fn new_heap(device: &ID3D12Device) -> Option<ID3D12Heap> {
++    let desc = D3D12_HEAP_DESC {
++        SizeInBytes: HEAP_BYTES,
++        Properties: D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
++        Alignment: 0,
++        Flags: D3D12_HEAP_FLAG_ALLOW_ONLY_NON_RT_DS_TEXTURES | crate::host::not_resident(),
++    };
++    let mut heap: Option<ID3D12Heap> = None;
++    // (Engineer S1, `VICTORY_CRIT_PIECES`) Named in the trace when long.
++    let making = crate::timeline::span("a resource made: heap of texture pages");
++    // SAFETY: plain creation.
++    if let Err(e) = unsafe { device.CreateHeap(&desc, &mut heap) } {
++        crate::residency::allocation_error(&e);
++        tracing::warn!(error = %e, "no heap of texture pages");
++    }
++    let heap = heap.filter(|h| crate::host::resident(device, h).and_then(|()| crate::host::mapped(device)).is_ok());
++    making.end();
++    heap
++}
++
++// ---- (Engineer NT1, `VICTORY_TEX_HEAPS_AHEAD`) Heaps made ahead by a thread of their own -------------------------
++//
++// A heap made ahead of need ([`Pages::take`], when fewer than the ripe count are empty) was made by the thread that
++// took pages, under the pages' lock: a texture pass's translating thread, 95 ms a heap, and every other copy on pages
++// waited for the lock meanwhile (138 heaps made over nt-copy1's route, 90 given back). With it, that thread only asks;
++// a thread of the heaps makes the heap without the lock, then takes it, looks again whether one is still wanted (fewer
++// empty than the ripe count, under the cap) and adds it, made when the newest submission begun THEN began (a later
++// mark than before: ripe no sooner). A heap the pages need now (none has room) is made as before, by the asking thread.
++
++/// Whether it is on now: `VICTORY_TEX_HEAPS_AHEAD=1`, or its phases with `VICTORY_AB`.
++pub(crate) fn heaps_ahead_apart() -> bool {
++    #[cfg(feature = "diagnostics")]
++    {
++        static B: std::sync::OnceLock<Option<u32>> = std::sync::OnceLock::new();
++        if let Some(bit) = *B.get_or_init(|| crate::ab::bit("VICTORY_TEX_HEAPS_AHEAD")) {
++            return crate::ab::on(bit);
++        }
++    }
++    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
++    *ON.get_or_init(|| {
++        let on = std::env::var("VICTORY_TEX_HEAPS_AHEAD").is_ok_and(|v| v.trim() == "1");
++        if on {
++            tracing::warn!(
++                "VICTORY_TEX_HEAPS_AHEAD=1 (engineer NT1): heaps of texture pages made ahead of need by a thread of their own, outside the pages' lock"
++            );
++        }
++        on
++    })
++}
++
++/// Since the last line: heaps made ahead on the asking thread, microseconds; heaps made for need there, microseconds;
++/// askings of the heaps' thread (one at a time: those while it works are one), heaps it added, microseconds it
++/// made them in, those it made and let go (no longer wanted by then), those refused.
++static AHEAD: [AtomicU64; 9] = [const { AtomicU64::new(0) }; 9];
++const A_INLINE: usize = 0;
++const A_INLINE_US: usize = 1;
++const A_NEEDED: usize = 2;
++const A_NEEDED_US: usize = 3;
++const A_ASKED: usize = 4;
++const A_ADDED: usize = 5;
++const A_APART_US: usize = 6;
++const A_UNWANTED: usize = 7;
++const A_REFUSED: usize = 8;
++
++/// Whether the heaps' thread has an asking it has not taken yet, and it.
++static ASKING: (Mutex<bool>, std::sync::Condvar) = (Mutex::new(false), std::sync::Condvar::new());
++
++/// The heaps' thread is asked for a heap (`may`: not while a refused one's retry waits).
++fn ask_heap_ahead(may: bool) {
++    if !may {
++        return;
++    }
++    static THREAD: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
++    if !*THREAD.get_or_init(|| std::thread::Builder::new().name("victory-heaps-ahead".into()).spawn(heaps_ahead).is_ok()) {
++        return;
++    }
++    let mut asked = ASKING.0.lock().unwrap_or_else(|e| e.into_inner());
++    if !*asked {
++        *asked = true;
++        AHEAD[A_ASKED].fetch_add(1, Ordering::Relaxed);
++        ASKING.1.notify_one();
++    }
++}
++
++/// The heaps' thread: one heap per asking, made without the lock.
++fn heaps_ahead() {
++    loop {
++        {
++            let mut asked = ASKING.0.lock().unwrap_or_else(|e| e.into_inner());
++            while !*asked {
++                asked = ASKING.1.wait(asked).unwrap_or_else(|e| e.into_inner());
++            }
++        }
++        if let Some(device) = crate::host::host().map(|h| h.device.clone()) {
++            let began = std::time::Instant::now();
++            let heap = new_heap(&device);
++            AHEAD[A_APART_US].fetch_add(began.elapsed().as_micros() as u64, Ordering::Relaxed);
++            let unwanted = {
++                let mut pages = lock();
++                match heap {
++                    Some(heap) => {
++                        let ripe = Ripe::now();
++                        let cap = super::cap().or(super::classes()).unwrap_or(Cap { pct: 95 });
++                        if pages.empty() < ripe.ahead && !cap.over(blocks_since(pages.count()) + 1) {
++                            pages.add(heap, ripe.started);
++                            AHEAD[A_ADDED].fetch_add(1, Ordering::Relaxed);
++                            None
++                        } else {
++                            AHEAD[A_UNWANTED].fetch_add(1, Ordering::Relaxed);
++                            Some(heap)
++                        }
++                    }
++                    None => {
++                        pages.retry_at = crate::host::now_ms() + 500;
++                        AHEAD[A_REFUSED].fetch_add(1, Ordering::Relaxed);
++                        None
++                    }
++                }
++            };
++            // (Let go after the lock.)
++            drop(unwanted);
++        }
++        *ASKING.0.lock().unwrap_or_else(|e| e.into_inner()) = false;
++    }
++}
++
++/// The figures of [`AHEAD`] since the last call, for the line of `texture::ahead` (`VICTORY_TEX_LISTED_CARD`):
++/// `heaps: ahead_inline=n,ms needed_inline=n,ms apart: asked=n added=n ms unwanted=n refused=n`.
++pub(crate) fn heaps_ahead_text() -> String {
++    let take = |i: usize| AHEAD[i].swap(0, Ordering::Relaxed);
++    let ms = |us: u64| us as f64 / 1e3;
++    let (inline, inline_us, needed, needed_us) = (take(A_INLINE), take(A_INLINE_US), take(A_NEEDED), take(A_NEEDED_US));
++    let (asked, added, apart_us, unwanted, refused) = (take(A_ASKED), take(A_ADDED), take(A_APART_US), take(A_UNWANTED), take(A_REFUSED));
++    format!(
++        "heaps={}: ahead_inline={inline},{:.1} needed_inline={needed},{:.1} apart: asked={asked} added={added},{:.1} unwanted={unwanted} refused={refused}",
++        if heaps_ahead_apart() { "apart" } else { "inline" },
++        ms(inline_us),
++        ms(needed_us),
++        ms(apart_us)
++    )
++}
++
+ /// Page heaps when the card's figures were last taken ([`tick`]).
+ static HEAPS_THEN: AtomicU64 = AtomicU64::new(0);
+ 
+@@ -978,6 +1118,36 @@ pub(crate) fn line(budget: u64, raw: u64, net: u64) -> String {
+ mod tests {
+     use super::*;
+ 
++    /// (NT1, `VICTORY_TEX_HEAPS_AHEAD`) With a device: the heaps' thread makes its heap while the pages' lock is held
++    /// elsewhere (it does not need it to make one), and only then takes it, to add the heap or let it go; two askings
++    /// while it works are one.
++    #[test]
++    fn a_heap_ahead_is_made_outside_the_pages_lock() {
++        use std::time::{Duration, Instant};
++        if crate::host::host().is_none() {
++            return;
++        }
++        let now = |i: usize| AHEAD[i].load(Ordering::Relaxed);
++        let ended = || now(A_ADDED) + now(A_UNWANTED) + now(A_REFUSED);
++        let (asked, ends, apart) = (now(A_ASKED), ended(), now(A_APART_US));
++        let held = lock();
++        ask_heap_ahead(true);
++        ask_heap_ahead(true);
++        let started = Instant::now();
++        while now(A_APART_US) == apart && started.elapsed() < Duration::from_secs(10) {
++            std::thread::sleep(Duration::from_millis(5));
++        }
++        std::thread::sleep(Duration::from_millis(100));
++        assert_eq!(ended(), ends, "nothing added or let go while the lock is held elsewhere");
++        assert!(now(A_APART_US) > apart, "the heap was made meanwhile");
++        drop(held);
++        let started = Instant::now();
++        while *ASKING.0.lock().unwrap_or_else(|e| e.into_inner()) && started.elapsed() < Duration::from_secs(10) {
++            std::thread::sleep(Duration::from_millis(5));
++        }
++        assert_eq!((now(A_ASKED) - asked, ended() - ends), (1, 1));
++    }
++
+     #[test]
+     fn regions_follow_the_tiles_order_across_levels_and_the_packed_ones() {
+         // Level 0: 4 x 2 tiles, level 1: 2 x 1, packed 2 tiles: 12 tiles.
+diff --git a/crates/victory-gpu/src/pool/pages/migrate.rs b/crates/victory-gpu/src/pool/pages/migrate.rs
+index 9b51fe8..71a5e6b 100644
+--- a/crates/victory-gpu/src/pool/pages/migrate.rs
++++ b/crates/victory-gpu/src/pool/pages/migrate.rs
+@@ -817,7 +817,7 @@ mod tests {
+                 // A heap of its own for the new pages if no other has room.
+                 let mut got = take_elsewhere(&mut pages, first, k);
+                 if got.is_none() {
+-                    pages.make(device, crate::host::now_ms(), super::super::Ripe::ALL).unwrap();
++                    pages.make(device, crate::host::now_ms(), super::super::Ripe::ALL, false).unwrap();
+                     got = take_elsewhere(&mut pages, first, k);
+                 }
+                 got.unwrap()
+diff --git a/crates/victory-gpu/src/texknown.rs b/crates/victory-gpu/src/texknown.rs
+new file mode 100644
+index 0000000..3f3fb97
+--- /dev/null
++++ b/crates/victory-gpu/src/texknown.rs
+@@ -0,0 +1,603 @@
++//! (Engineer NT1, 2026-12-03, `fault-sites\texture-checking-native.md`) `VICTORY_TEX_KNOWN` = unset/`0` off (as
++//! before), `check`, `1`: texture checks left out where the write is known. Live in a `VICTORY_AB` list in
++//! diagnostics builds (the tells it reads are recorded in every phase once the switch is set or named).
++//!
++//! **The rule.** A texture's memory whose every 64 KiB page lies in the title's streaming region and is GPU-only by
++//! the title's OWN page state table (F24: bit 62 "CPU-mapped" clear, bit 63 "GPU-mapped" set; on the console no CPU
++//! code can touch such a page) is written by nothing but our own writers: our DirectStorage (told at completion at
++//! every address that shows the bytes), our copies into title memory (the title's copy commands we carry out, file
++//! reads), the landings of shader writes, and mapping changes. Each of those tells the textures' generation table
++//! (`crate::textold`, a stamp per 4 KiB page) after its bytes are in. So when no tell lies over the memory since a
++//! check last read it, the memory holds what that check read: the next check is left out.
++//!
++//! **Where.** (a) the recheck looks of textures picked by index (`draw.rs` `heap_textures`: the 48 KiB prints at 4,
++//! 12, 40, 120 and 400 frames after an upload or a same-bytes finding), and the print that starts the chain; (b) the
++//! uploads' same-bytes look (`texture::unchanged_with`: the digest of everything the host copy holds); (c) a refresh's
++//! hash for its turn of eight frames, its young or hot frames (`texture::Staging::refresh_timed`; the guard is still
++//! asked, and a hash because the guard saw a write, a first read and a bake's exact read stay as they are).
++//!
++//! **`check`.** Everything is done as before; where the rule would have left a check out, the check's own answer is
++//! compared with the rule's: every change it finds there is a MISS (must be 0 over a whole run before `1` is trusted),
++//! named in a WARN line (address, bytes, site, frames since the read). **`1`.** The rule decides; a safety net (one
++//! texture in 64 frames by address, within 1 MiB a frame: `textold::net_turn`) hashes refreshes the rule passed over
++//! all the same and counts what it finds (must be 0).
++//!
++//! Only the tells of our own writers are recorded for it (the title's hooked writers, thousands a frame, cannot write
++//! a GPU-only page and are not stamped unless `VICTORY_TEX_TOLD` itself is set).
++//!
++//! Counted (a line `textures known (VICTORY_TEX_KNOWN...)` every 5 s): per site, the checks asked, those not eligible
++//! (not all GPU-only, or no read generation), those told changed, those quiet (left out with `1`, MB), the misses
++//! (`check`), the net's looks and finds (`1`).
++
++use std::sync::OnceLock;
++use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
++
++fn own() -> u8 {
++    static M: OnceLock<u8> = OnceLock::new();
++    *M.get_or_init(|| {
++        let m = match std::env::var("VICTORY_TEX_KNOWN").ok().as_deref().map(str::trim) {
++            Some("1") => 1,
++            Some("check") => 2,
++            _ => 0,
++        };
++        if m != 0 {
++            tracing::warn!(
++                "TEXTURES KNOWN (engineer NT1): VICTORY_TEX_KNOWN={}: checks of textures on pages the title keeps GPU-only are left out while no write of ours was told over them (recheck prints, same-bytes looks, turn/young/hot hashes); line 'textures known' every 5 s",
++                ["0", "1", "check"][m as usize]
++            );
++        }
++        m
++    })
++}
++
++#[cfg(feature = "diagnostics")]
++fn ab_bit() -> Option<u32> {
++    static B: OnceLock<Option<u32>> = OnceLock::new();
++    *B.get_or_init(|| crate::ab::bit("VICTORY_TEX_KNOWN"))
++}
++
++/// 0 off, 1 on, 2 check, now (in a `VICTORY_AB` off phase: 0).
++#[inline]
++pub(crate) fn mode() -> u8 {
++    #[cfg(feature = "diagnostics")]
++    if let Some(bit) = ab_bit() {
++        if !crate::ab::on(bit) {
++            return 0;
++        }
++        return if own() != 0 { own() } else { 1 };
++    }
++    own()
++}
++
++/// The switch set, or named in `VICTORY_AB`, or `VICTORY_TEX_AT_COPY` set or named: the tells of our writers are
++/// recorded (the map's first-sight counter reads them too).
++#[inline]
++pub(crate) fn configured() -> bool {
++    static C: OnceLock<bool> = OnceLock::new();
++    *C.get_or_init(|| {
++        if at_copy_configured() {
++            own();
++            return true;
++        }
++        #[cfg(feature = "diagnostics")]
++        if ab_bit().is_some() {
++            own();
++            return true;
++        }
++        own() != 0
++    })
++}
++
++// ---- first sights uploaded at the title's copy (`VICTORY_TEX_AT_COPY`) -------------------------------------------
++
++/// (Engineer NT1, lead's item 1) `VICTORY_TEX_AT_COPY=1` (default off; follows `VICTORY_AB` when named there): when
++/// our execution of one of the title's copy commands fills title memory (`host.rs` `copy_mapped`, after the bytes),
++/// the placed textures of the view heap whose memory it wrote and that have no host copy yet get their host texture
++/// and their first upload on the upload-ahead workers THEN (`texture::ahead`), by a thread of their own: the draw's
++/// texture pass later finds the upload on its way or landed (`texture::ahead::take` -> `Known`, or the same-bytes look
++/// finds the bytes held) and has nothing to make. Only for a texture all of whose memory is mapped, not read through
++/// tables (those are a draw's), with room on the card. What the slot shows is still decided by the pass alone.
++fn at_copy_own() -> bool {
++    static ON: OnceLock<bool> = OnceLock::new();
++    *ON.get_or_init(|| {
++        let on = std::env::var("VICTORY_TEX_AT_COPY").is_ok_and(|v| v.trim() == "1");
++        if on {
++            tracing::warn!(
++                "VICTORY_TEX_AT_COPY=1 (engineer NT1): textures with no host copy whose memory our execution of the title's copy commands fills get their host texture and first upload on the upload-ahead workers at that copy; line 'first sights at the title's copy' every 5 s"
++            );
++        }
++        on
++    })
++}
++
++#[cfg(feature = "diagnostics")]
++fn at_copy_bit() -> Option<u32> {
++    static B: OnceLock<Option<u32>> = OnceLock::new();
++    *B.get_or_init(|| crate::ab::bit("VICTORY_TEX_AT_COPY"))
++}
++
++fn at_copy_configured() -> bool {
++    #[cfg(feature = "diagnostics")]
++    if at_copy_bit().is_some() {
++        return true;
++    }
++    at_copy_own()
++}
++
++/// Whether first sights are started at the title's copy now (in a `VICTORY_AB` off phase: no).
++pub(crate) fn at_copy() -> bool {
++    #[cfg(feature = "diagnostics")]
++    if let Some(bit) = at_copy_bit() {
++        return crate::ab::on(bit);
++    }
++    at_copy_own()
++}
++
++/// The view heap the texture passes last went over (the title has one: `descriptor::host`'s shortcut).
++static VIEW_HEAP: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
++
++/// (The texture pass) It goes over `heap`'s slots.
++pub(crate) fn view_heap(heap: usize) {
++    if at_copy_configured() {
++        VIEW_HEAP.store(heap, Relaxed);
++    }
++}
++
++/// Ranges our copies filled, for the worker.
++static COPIED: (std::sync::Mutex<Vec<(usize, usize)>>, std::sync::Condvar) =
++    (std::sync::Mutex::new(Vec::new()), std::sync::Condvar::new());
++const COPIED_MOST: usize = 1 << 14;
++
++// Since the last line: ranges taken, dropped (queue full), slots found under them, of them with a host copy already,
++// not all mapped, no room, read through tables, not a title-filled texture, uploads started ahead, already on their
++// way, turned down by the upload-ahead rules, and the worker's microseconds.
++const AC_RANGES: usize = 0;
++const AC_DROPPED: usize = 1;
++const AC_SLOTS: usize = 2;
++const AC_HAD: usize = 3;
++const AC_PARTLY: usize = 4;
++const AC_ROOM: usize = 5;
++const AC_TABLED: usize = 6;
++const AC_NOT_TITLE: usize = 7;
++const AC_STARTED: usize = 8;
++const AC_KNOWN: usize = 9;
++const AC_DOWN: usize = 10;
++const AC_US: usize = 11;
++const NAC: usize = 12;
++static AC: [AtomicU64; NAC] = [const { AtomicU64::new(0) }; NAC];
++
++/// (`host.rs` `copy_mapped`) Our execution of a title copy put its bytes in title memory `[dst, dst + len)`.
++#[inline]
++pub(crate) fn copied(dst: usize, len: usize) {
++    if len == 0 || !at_copy() {
++        return;
++    }
++    static WORKER: OnceLock<()> = OnceLock::new();
++    WORKER.get_or_init(|| {
++        let _ = std::thread::Builder::new().name("victory-tex-at-copy".into()).spawn(at_copy_worker);
++    });
++    let mut q = COPIED.0.lock().unwrap_or_else(|e| e.into_inner());
++    if q.len() >= COPIED_MOST {
++        AC[AC_DROPPED].fetch_add(1, Relaxed);
++        return;
++    }
++    q.push((dst, dst.saturating_add(len)));
++    drop(q);
++    COPIED.1.notify_one();
++}
++
++fn at_copy_worker() {
++    loop {
++        let mut ranges = {
++            let mut q = COPIED.0.lock().unwrap_or_else(|e| e.into_inner());
++            while q.is_empty() {
++                q = COPIED.1.wait(q).unwrap_or_else(|e| e.into_inner());
++            }
++            std::mem::take(&mut *q)
++        };
++        let began = std::time::Instant::now();
++        ranges.sort_unstable();
++        let mut joined: Vec<(usize, usize)> = Vec::with_capacity(ranges.len());
++        for (a, b) in ranges {
++            match joined.last_mut() {
++                Some(last) if a <= last.1 => last.1 = last.1.max(b),
++                _ => joined.push((a, b)),
++            }
++        }
++        AC[AC_RANGES].fetch_add(joined.len() as u64, Relaxed);
++        let heap = VIEW_HEAP.load(Relaxed);
++        if heap != 0 && at_copy() {
++            for (a, b) in joined {
++                let _ = crate::descriptor::with_heap(heap, |heap| start_first_sights(heap, a, b));
++            }
++        }
++        AC[AC_US].fetch_add(began.elapsed().as_micros() as u64, Relaxed);
++    }
++}
++
++/// The first uploads of the placed textures of `heap` under `[a, b)` that have no host copy, on the workers.
++fn start_first_sights(heap: &crate::descriptor::Heap, a: usize, b: usize) {
++    use crate::descriptor::View;
++    let Some(host) = heap.host() else { return };
++    for index in host.placed_slots_holding(a as u64, b as u64) {
++        AC[AC_SLOTS].fetch_add(1, Relaxed);
++        let Some(view) = heap.handle(index).and_then(crate::descriptor::view) else { continue };
++        let View::Placed(false, placed_desc, desc) = &view else { continue };
++        let Some(View::Shader(resource, _)) = crate::descriptor::host::placed_texture(&view) else { continue };
++        let resource = resource as crate::object::This;
++        if crate::resource::made_copy(resource).is_some() {
++            AC[AC_HAD].fetch_add(1, Relaxed);
++            continue;
++        }
++        let first = crate::resource::first_mip(desc);
++        let address = u64::from(desc[10]) | u64::from(desc[11]) << 32;
++        let len = crate::resource::placed_bytes_from(placed_desc, first).unwrap_or(0);
++        if len == 0 || crate::texture::mapped_bytes(address as *const u8, len as usize) < len {
++            AC[AC_PARTLY].fetch_add(1, Relaxed);
++            continue;
++        }
++        if crate::texture::is_staged(resource) {
++            AC[AC_TABLED].fetch_add(1, Relaxed);
++            continue;
++        }
++        if !crate::resource::room(crate::host::host().and_then(|h| h.video_memory())) || !crate::residency::admit_texture_pass(false) {
++            AC[AC_ROOM].fetch_add(1, Relaxed);
++            continue;
++        }
++        let Some(texture) = crate::resource::host_resource(resource) else { continue };
++        if !crate::texture::title_written(&texture) {
++            AC[AC_NOT_TITLE].fetch_add(1, Relaxed);
++            continue;
++        }
++        match crate::texture::ahead::take(resource, first, u64::MAX) {
++            Some(crate::texture::ahead::Taken::New(job)) => {
++                crate::texture::ahead::send(&job);
++                AC[AC_STARTED].fetch_add(1, Relaxed);
++            }
++            Some(crate::texture::ahead::Taken::Known(_)) => {
++                AC[AC_KNOWN].fetch_add(1, Relaxed);
++            }
++            None => {
++                AC[AC_DOWN].fetch_add(1, Relaxed);
++            }
++        }
++    }
++}
++
++/// For the map's line: whether a `VICTORY_AB` phase has the switch on now (`None`: not named in `VICTORY_AB`).
++pub(crate) fn phase() -> Option<bool> {
++    #[cfg(feature = "diagnostics")]
++    if let Some(bit) = ab_bit() {
++        return Some(crate::ab::on(bit));
++    }
++    None
++}
++
++// ---- the bound of the texture passes inside a list (`VICTORY_TEX_PASS_MS`) ---------------------------------------
++
++/// (Engineer NT1, the lead's addition after `fault-sites\stutter-causes.md`: 103 of 182 frames over 150 ms waited for
++/// a texture pass inside one list's translation) `VICTORY_TEX_PASS_MS=<ms>` (default off; in diagnostics builds it
++/// follows `VICTORY_AB` when named there): the pass over textures picked by index (the heap pass, and the frame's
++/// early pass) stops after this many milliseconds, and the tripled time of a backlog (`VICTORY_TEXTURE_CATCHUP`) is
++/// not given; the slots it did not reach stay due, for the next frames' passes, in the queue's order. Meanwhile such a
++/// slot shows what it showed (an older level of the texture, or the grey stand-in of a texture not uploaded yet,
++/// `VICTORY_SHOW_AFTER`). A decoration bake's pass is not bounded (its draw samples at once).
++pub(crate) fn pass_ms() -> Option<u64> {
++    static MS: OnceLock<Option<u64>> = OnceLock::new();
++    let ms = *MS.get_or_init(|| {
++        let ms = std::env::var("VICTORY_TEX_PASS_MS").ok().and_then(|v| v.trim().parse::<u64>().ok()).filter(|&ms| ms > 0);
++        if let Some(ms) = ms {
++            tracing::warn!(
++                ms,
++                "VICTORY_TEX_PASS_MS (engineer NT1): the texture passes inside a list stop after {ms} ms (no tripled backlog time); the rest stays due for the next frames"
++            );
++        }
++        ms
++    });
++    #[cfg(feature = "diagnostics")]
++    {
++        static B: OnceLock<Option<u32>> = OnceLock::new();
++        if let Some(bit) = *B.get_or_init(|| crate::ab::bit("VICTORY_TEX_PASS_MS"))
++            && !crate::ab::on(bit)
++        {
++            return None;
++        }
++    }
++    ms
++}
++
++/// Since the last line: passes cut by [`pass_ms`], and the slots they left due.
++static CUT: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
++
++/// A pass was cut by [`pass_ms`] with `left` due slots not reached.
++pub(crate) fn pass_cut(left: usize) {
++    CUT[0].fetch_add(1, Relaxed);
++    CUT[1].fetch_add(left as u64, Relaxed);
++}
++
++// ---- the title's page state table (F24; the same reads as victory-hle's `pagekinds`, coder G) ------------------
++
++/// RVAs in the title's image: the streaming region's CPU-view base and bytes, its GPU-view base, and the page state
++/// table (a u64 per 64 KiB page of the region: bit 62 CPU-mapped, bit 63 GPU-mapped).
++const CPU_BASE: usize = 0x09e1_dac0;
++const CPU_BYTES: usize = 0x09e1_dac8;
++const GPU_BASE: usize = 0x09e1_dad0;
++const STATE: usize = 0x071b_fb08;
++const K64: usize = 64 << 10;
++
++fn global(base: usize, rva: usize) -> usize {
++    // SAFETY: a u64 of the title's mapped image (.data), read as the runtime's page-kinds meter reads it.
++    unsafe { ((base + rva) as *const usize).read_volatile() }
++}
++
++/// Whether every 64 KiB page of `[at, at + len)` lies in the streaming region (either view) and is GPU-only by the
++/// title's own table. False before the title has set its region up.
++pub(crate) fn gpu_only(at: usize, len: usize) -> bool {
++    let base = crate::hlehooks::readback::image() as usize;
++    if base == 0 || len == 0 {
++        return false;
++    }
++    let (cpu, bytes, gpu, table) = (global(base, CPU_BASE), global(base, CPU_BYTES), global(base, GPU_BASE), global(base, STATE));
++    if bytes == 0 || table == 0 {
++        return false;
++    }
++    let end = at.saturating_add(len);
++    let mut a = at / K64 * K64;
++    while a < end {
++        let index = if cpu != 0 && (cpu..cpu + bytes).contains(&a) {
++            (a - cpu) / K64
++        } else if gpu != 0 && (gpu..gpu + bytes).contains(&a) {
++            (a - gpu) / K64
++        } else {
++            return false;
++        };
++        if index >= bytes / K64 {
++            return false;
++        }
++        // SAFETY: the title's table holds a u64 per 64 KiB page of the region.
++        let e = unsafe { ((table + index * 8) as *const u64).read_volatile() };
++        if e >> 62 & 1 != 0 || e >> 63 == 0 {
++            return false;
++        }
++        a += K64;
++    }
++    true
++}
++
++// ---- the rule -----------------------------------------------------------------------------------------------------
++
++/// What the rule says of a check.
++#[derive(Clone, Copy, PartialEq, Eq, Debug)]
++pub(crate) enum Known {
++    /// It does not apply: not all on GPU-only pages, or no read generation to go by.
++    No,
++    /// A write of ours was told over the memory since: the check is needed.
++    Told,
++    /// No tell since the read: the memory holds what was read.
++    Quiet,
++}
++
++/// The rule over `[at, at + len)`, read at tells' generation `since` (0: not known).
++pub(crate) fn rule(at: usize, len: usize, since: u64) -> Known {
++    if since == 0 || !crate::textold::recording() || !gpu_only(at, len) {
++        return Known::No;
++    }
++    if crate::textold::look(at, len, since).changed(since) { Known::Told } else { Known::Quiet }
++}
++
++/// A print that was not taken (the rule answered for it): never equal to a print ([`crate::texture::fingerprint`]
++/// is odd).
++pub(crate) const UNPRINTED: u64 = 2;
++
++/// The print that starts a slot's recheck chain over `[at, at + len)` (`print` takes it), and the tells' generation
++/// it is read at (0: the tells are not recorded). With `1`, memory the rule applies to is not printed: its looks to
++/// come are answered by the tells, and a look the tells cannot answer finds it "changed" (the same-bytes look then
++/// decides).
++pub(crate) fn new_print(at: u64, len: u64, print: impl FnOnce() -> u64) -> (u64, u64) {
++    if !configured() {
++        return (print(), 0);
++    }
++    let since = crate::textold::now();
++    let mode = mode();
++    if mode != 0 {
++        let eligible = crate::textold::recording() && gpu_only(at as usize, len as usize);
++        asked(SITE_PRINT, if eligible { Known::Quiet } else { Known::No }, len.min(48 << 10) as usize);
++        if mode == 1 && eligible {
++            return (UNPRINTED, since);
++        }
++    }
++    (print(), since)
++}
++
++// ---- counts -------------------------------------------------------------------------------------------------------
++
++pub(crate) const SITE_RECHECK: usize = 0;
++pub(crate) const SITE_PRINT: usize = 1;
++pub(crate) const SITE_SAME: usize = 2;
++pub(crate) const SITE_REFRESH: usize = 3;
++const SITES: usize = 4;
++const SITE_NAMES: [&str; SITES] = ["recheck looks", "new prints", "same-bytes looks", "refresh hashes (turn/young/hot)"];
++// Per site: asked, not eligible, told, quiet, quiet bytes, misses, net looks, net finds.
++const F_ASKED: usize = 0;
++const F_NO: usize = 1;
++const F_TOLD: usize = 2;
++const F_QUIET: usize = 3;
++const F_QUIET_BYTES: usize = 4;
++const F_MISS: usize = 5;
++const F_NET: usize = 6;
++const F_NET_FOUND: usize = 7;
++const NF: usize = 8;
++static N: [[AtomicU64; NF]; SITES] = [const { [const { AtomicU64::new(0) }; NF] }; SITES];
++
++/// The rule was asked at `site` and answered `known` for `bytes` of memory.
++pub(crate) fn asked(site: usize, known: Known, bytes: usize) {
++    let n = &N[site];
++    n[F_ASKED].fetch_add(1, Relaxed);
++    match known {
++        Known::No => n[F_NO].fetch_add(1, Relaxed),
++        Known::Told => n[F_TOLD].fetch_add(1, Relaxed),
++        Known::Quiet => {
++            n[F_QUIET_BYTES].fetch_add(bytes as u64, Relaxed);
++            n[F_QUIET].fetch_add(1, Relaxed)
++        }
++    };
++}
++
++/// (`check`, or the net with `1`) The check at `site` ran where the rule said quiet, and found the memory `changed`.
++pub(crate) fn checked(site: usize, net: bool, changed: bool, at: usize, len: usize, since: u64) {
++    if net {
++        N[site][F_NET].fetch_add(1, Relaxed);
++    }
++    if !changed {
++        return;
++    }
++    let k = N[site][if net { F_NET_FOUND } else { F_MISS }].fetch_add(1, Relaxed);
++    if k < 32 || k.is_power_of_two() {
++        let class = crate::refclass::NAMES[crate::refclass::class_of(at).min(crate::refclass::N - 1)];
++        let twice = crate::inplace::shown_twice(at / K64, at.saturating_add(len).div_ceil(K64));
++        tracing::warn!(
++            site = SITE_NAMES[site],
++            address = format_args!("{at:#x}"),
++            bytes = len,
++            since,
++            now = crate::textold::now(),
++            class,
++            shown_twice = twice,
++            frame = crate::frame::current(),
++            "textures known (VICTORY_TEX_KNOWN): {} a change where no write of ours was told (the rule would have left the check out)",
++            if net { "the safety net found" } else { "MISS:" }
++        );
++    }
++}
++
++/// Every 5 s (from the frame's meter lines).
++pub(crate) fn line() {
++    static BOUND: OnceLock<bool> = OnceLock::new();
++    let bound = *BOUND.get_or_init(|| std::env::var_os("VICTORY_TEX_PASS_MS").is_some());
++    if !configured() && !bound && !at_copy_configured() {
++        return;
++    }
++    static LAST: std::sync::Mutex<(u64, u64)> = std::sync::Mutex::new((0, 0));
++    let now_ms = crate::host::now_ms();
++    let frame = crate::frame::current();
++    let frames = {
++        let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
++        if last.0 != 0 && now_ms < last.0 + 5000 {
++            return;
++        }
++        let frames = frame.saturating_sub(last.1).max(1) as f64;
++        *last = (now_ms, frame);
++        frames
++    };
++    let mut text = String::new();
++    for (site, name) in SITE_NAMES.iter().enumerate() {
++        let v: [u64; NF] = std::array::from_fn(|i| N[site][i].swap(0, Relaxed));
++        let f = |i: usize| v[i] as f64 / frames;
++        text.push_str(&format!(
++            "; {name}: asked {:.1}, not eligible {:.1}, told {:.1}, quiet {:.1} ({:.2} MB), MISSES {} (total), net {:.2} found {}",
++            f(F_ASKED),
++            f(F_NO),
++            f(F_TOLD),
++            f(F_QUIET),
++            f(F_QUIET_BYTES) / 1e6,
++            v[F_MISS],
++            f(F_NET),
++            v[F_NET_FOUND]
++        ));
++    }
++    let phase = match phase() {
++        Some(true) => " (phase on)",
++        Some(false) => " (phase off)",
++        None => "",
++    };
++    let [cut, left] = [0, 1].map(|i| CUT[i].swap(0, Relaxed));
++    if configured() {
++        tracing::info!(
++            "textures known (VICTORY_TEX_KNOWN={}{phase}, engineer NT1) per frame{text}",
++            ["0", "1", "check"][usize::from(own().min(2))]
++        );
++    }
++    if bound {
++        tracing::info!(
++            "texture passes bounded (VICTORY_TEX_PASS_MS, engineer NT1; now {}): {cut} passes cut in the last {frames:.0} frames, {left} due slots left to later passes",
++            pass_ms().map_or_else(|| "off".to_string(), |ms| format!("{ms} ms"))
++        );
++    }
++    if at_copy_configured() {
++        let v: [u64; NAC] = std::array::from_fn(|i| AC[i].swap(0, Relaxed));
++        let f = |i: usize| v[i] as f64 / frames;
++        tracing::info!(
++            "first sights at the title's copy (VICTORY_TEX_AT_COPY, engineer NT1; now {}) per frame: {:.1} ranges our copies filled ({} dropped), \
++             {:.1} slots of placed textures under them: {:.1} had a host copy, {:.1} not all mapped, {:.1} no room, {:.1} read through tables, \
++             {:.1} not filled by the title; uploads started ahead {:.2}, on their way already {:.2}, turned down {:.2}; the worker {:.2} ms",
++            if at_copy() { "on" } else { "off" },
++            f(AC_RANGES),
++            v[AC_DROPPED],
++            f(AC_SLOTS),
++            f(AC_HAD),
++            f(AC_PARTLY),
++            f(AC_ROOM),
++            f(AC_TABLED),
++            f(AC_NOT_TITLE),
++            f(AC_STARTED),
++            f(AC_KNOWN),
++            f(AC_DOWN),
++            f(AC_US) / 1000.0
++        );
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn an_unprinted_mark_never_equals_a_print() {
++        assert_eq!(UNPRINTED & 1, 0, "prints are odd");
++        assert_ne!(UNPRINTED, 0, "0 means no print at all in the texture queue");
++    }
++
++    #[test]
++    fn unset_it_prints_as_before_and_keeps_no_generation() {
++        // (No VICTORY_TEX_KNOWN in the tests' environment.)
++        assert!(!configured());
++        assert_eq!(mode(), 0);
++        let mut taken = 0;
++        let (print, since) = new_print(0x5_0000_0000, 4096, || {
++            taken += 1;
++            0x1235
++        });
++        assert_eq!((print, since, taken), (0x1235, 0, 1));
++        assert_eq!(pass_ms(), None);
++    }
++
++    #[test]
++    fn unset_our_copies_start_nothing() {
++        // (No VICTORY_TEX_AT_COPY in the tests' environment.)
++        assert!(!at_copy());
++        copied(0x5_0000_0000, 4096);
++        assert!(COPIED.0.lock().unwrap().is_empty());
++        view_heap(0x1234);
++        assert_eq!(VIEW_HEAP.load(Relaxed), 0);
++    }
++
++    #[test]
++    fn a_miss_is_counted_only_where_the_check_found_a_change() {
++        let before = N[SITE_SAME][F_MISS].load(Relaxed);
++        checked(SITE_SAME, false, false, 0x5_0000_0000, 4096, 3);
++        assert_eq!(N[SITE_SAME][F_MISS].load(Relaxed), before);
++        checked(SITE_SAME, false, true, 0x5_0000_0000, 4096, 3);
++        assert_eq!(N[SITE_SAME][F_MISS].load(Relaxed), before + 1);
++        let net = N[SITE_REFRESH][F_NET].load(Relaxed);
++        checked(SITE_REFRESH, true, false, 0x5_0000_0000, 4096, 3);
++        assert_eq!(N[SITE_REFRESH][F_NET].load(Relaxed), net + 1);
++    }
++
++    #[test]
++    fn nothing_is_known_without_the_title_or_a_read() {
++        // No image base told in a test: no page is GPU-only, so the rule never applies.
++        assert!(!gpu_only(0x5_0000_0000, 4096));
++        assert_eq!(rule(0x5_0000_0000, 4096, 7), Known::No);
++        assert_eq!(rule(0x5_0000_0000, 4096, 0), Known::No);
++    }
++}
+diff --git a/crates/victory-gpu/src/texmap.rs b/crates/victory-gpu/src/texmap.rs
+new file mode 100644
+index 0000000..385695d
+--- /dev/null
++++ b/crates/victory-gpu/src/texmap.rs
+@@ -0,0 +1,692 @@
++//! (Engineer NT1, 2026-12-03) `VICTORY_TEX_MAP=1` (default off): the texture work of a frame by path and cause, for
++//! the map in `fault-sites\texture-checking-native.md`. Counted where the work is done, on the thread that does it
++//! (the submitting thread, a translating thread `victory-list-*`, a refresh helper `victory-wide-*`, an upload-ahead
++//! worker, any other), as a count, bytes and microseconds per kind:
++//!
++//! - the pass over textures picked by index (`draw.rs` `heap_textures`), per due slot: WHY it was due (a descriptor
++//!   write, the runtime's mapping or writing under its view, DirectStorage page writes, a short read, a bake, levels
++//!   waiting, looked at before with nothing there, uploaded in part, or the n-th look of the recheck chain) and WHAT
++//!   came of it (the recheck found it the same, nothing mapped, the same bytes held, uploaded ahead, an upload recorded
++//!   for a new host copy / a copy made again / bytes that differ / a look that could not answer, ...), with the time
++//!   from that slot's start to the next one's;
++//! - the refreshes (`texture::Staging::refresh_timed`), by what decided them (read once already, the write watch, the
++//!   tells, the guard said unwritten, the partial shortcut) and, where the memory was hashed, why (first read, the
++//!   guard saw a write, its turn of eight frames, young, hot, a bake's exact read, no guard answer) and whether the
++//!   hash found it changed;
++//! - the conversions (`Staging::detile`): bytes and time by swizzle family and block compression;
++//! - the uploads' same-bytes look (`texture::unchanged_with`) by its answer;
++//! - an upload's recording (`texture::upload_from`);
++//! - and, for every check that hashed or printed title memory, the memory's class (`refclass::class_of`) and whether
++//!   its pages are shown at another address too, split by whether the check found a change.
++//!
++//! Cost (when on): per counted event two clock reads (~25 ns each) and an add into a thread-local table, flushed into
++//! shared atomics every 64 events; the queue's lock is taken once more per due slot (`texture_slot_why`). Off: one
++//! `OnceLock` load per site. One line a second: `texmap ...` (see [`line`]); `fault-sites\tools\nt\texmap.py` reads it.
++
++use std::cell::{Cell, RefCell};
++use std::sync::OnceLock;
++use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
++
++/// Whether the map counts.
++#[inline]
++pub(crate) fn on() -> bool {
++    static ON: OnceLock<bool> = OnceLock::new();
++    *ON.get_or_init(|| {
++        let on = std::env::var_os("VICTORY_TEX_MAP").is_some_and(|v| v == "1");
++        if on {
++            tracing::info!(
++                "texture map (VICTORY_TEX_MAP=1, engineer NT1): the texture work by path and cause, one 'texmap' line a second; \
++                 fields <thread>.<kind>=count,bytes,microseconds over the second (threads: s submitting, l translating, \
++                 w refresh helpers, a uploads ahead, o other)"
++            );
++        }
++        on
++    })
++}
++
++// ---- thread classes -------------------------------------------------------------------------------------------------
++
++const NT: usize = 5;
++const THREADS: [&str; NT] = ["s", "l", "w", "a", "o"];
++
++fn thread_class() -> usize {
++    thread_local! {
++        static CLASS: Cell<u8> = const { Cell::new(u8::MAX) };
++    }
++    CLASS.with(|c| {
++        // The submitting thread says so only once it serves: asked anew until a class other than "other" is found.
++        let k = c.get();
++        if k != u8::MAX && k != 4 {
++            return k as usize;
++        }
++        let k = if crate::refclass::on_submit_thread() {
++            0
++        } else {
++            match std::thread::current().name() {
++                Some(n) if n.starts_with("victory-submit") => 0,
++                Some(n) if n.starts_with("victory-list-") => 1,
++                Some(n) if n.starts_with("victory-wide-") => 2,
++                Some(n) if n.starts_with("uploads ahead") => 3,
++                _ => 4,
++            }
++        };
++        c.set(k as u8);
++        k
++    })
++}
++
++// ---- kinds ----------------------------------------------------------------------------------------------------------
++
++/// Refreshes by what decided them.
++pub(crate) const R_ALONE_DONE: usize = 0;
++pub(crate) const R_INPLACE: usize = 1;
++pub(crate) const R_WATCHED_CLEAN: usize = 2;
++pub(crate) const R_WATCHED_READ: usize = 3;
++pub(crate) const R_TOLD_PASS: usize = 4;
++pub(crate) const R_GUARD_PASS: usize = 5;
++pub(crate) const R_PARTIAL_SKIP: usize = 6;
++pub(crate) const R_UNLOCKED: usize = 7;
++/// (`VICTORY_TEX_KNOWN=1`) Its turn/young/hot hash left out by the rule.
++pub(crate) const R_KNOWN_PASS: usize = 8;
++/// Hashed: why (`H_*`) x (same, changed), from here.
++pub(crate) const R_HASH: usize = 9;
++pub(crate) const H_FIRST: usize = 0;
++pub(crate) const H_GUARD: usize = 1;
++pub(crate) const H_TURN: usize = 2;
++pub(crate) const H_YOUNG: usize = 3;
++pub(crate) const H_HOT: usize = 4;
++pub(crate) const H_EXACT: usize = 5;
++pub(crate) const H_UNGUARDED: usize = 6;
++pub(crate) const H_TOLD: usize = 7;
++pub(crate) const H_PARTIAL: usize = 8;
++const NH: usize = 9;
++const HASH_WHY: [&str; NH] = ["first", "guard", "turn", "young", "hot", "exact", "unguarded", "told", "partial"];
++const R_END: usize = R_HASH + 2 * NH;
++const R_NAMES: [&str; R_HASH] =
++    ["alone_done", "inplace", "watched_clean", "watched_read", "told_pass", "guard_pass", "partial_skip", "unlocked", "known_pass"];
++
++/// Conversions: swizzle family x (not block compressed, block compressed).
++const D_BASE: usize = R_END;
++const ND: usize = 7;
++const DETILE: [&str; ND] = ["linear", "256b", "4k", "4k_xor", "64k", "64k_xor", "other"];
++const D_END: usize = D_BASE + 2 * ND;
++
++/// The uploads' same-bytes look by its answer.
++const S_BASE: usize = D_END;
++pub(crate) const S_NO_COPY: usize = 0;
++pub(crate) const S_NO_HOLDS: usize = 1;
++pub(crate) const S_LEVEL: usize = 2;
++pub(crate) const S_RULE: usize = 3;
++pub(crate) const S_TOLD: usize = 4;
++pub(crate) const S_AHEAD_SAME: usize = 5;
++pub(crate) const S_AHEAD_DIFFERS: usize = 6;
++pub(crate) const S_SAME: usize = 7;
++pub(crate) const S_DIFFERS: usize = 8;
++pub(crate) const S_UNREAD: usize = 9;
++pub(crate) const S_OFF: usize = 10;
++/// (`VICTORY_TEX_KNOWN=1`) Answered by the rule, nothing read.
++pub(crate) const S_KNOWN: usize = 11;
++const NS: usize = 12;
++const SAME: [&str; NS] =
++    ["no_copy", "no_holds", "level", "rule", "told", "ahead_same", "ahead_differs", "same", "differs", "unread", "off", "known"];
++const S_END: usize = S_BASE + NS;
++
++/// An upload's recording.
++const U_BASE: usize = S_END;
++pub(crate) const U_RECORDED: usize = 0;
++pub(crate) const U_CLEAN: usize = 1;
++pub(crate) const U_PLANE: usize = 2;
++pub(crate) const U_LEFT: usize = 3;
++/// (`VICTORY_TEX_LISTED_CARD`) Left to the upload ahead on its way; the list's submission waits for it on the card.
++pub(crate) const U_ON_CARD: usize = 4;
++const NU: usize = 5;
++const UPLOAD: [&str; NU] = ["recorded", "clean_left", "plane", "not_recorded", "on_card"];
++const U_END: usize = U_BASE + NU;
++
++/// The pass over textures picked by index: WHY a slot was due x WHAT came of it.
++const P_BASE: usize = U_END;
++pub(crate) const W_WRITTEN: usize = 0;
++pub(crate) const W_MEMORY: usize = 1;
++pub(crate) const W_PAGES: usize = 2;
++pub(crate) const W_SHORT: usize = 3;
++pub(crate) const W_BAKE: usize = 4;
++pub(crate) const W_WAITING: usize = 5;
++pub(crate) const W_LATER: usize = 6;
++pub(crate) const W_PARTLY: usize = 7;
++pub(crate) const W_RECHECK: usize = 8; // + the look (0..4)
++pub(crate) const W_UNKNOWN: usize = 13;
++const NW: usize = 14;
++const WHY: [&str; NW] =
++    ["written", "memory", "pages", "short", "bake", "waiting", "later", "partly", "recheck0", "recheck1", "recheck2", "recheck3", "recheck4", "unknown"];
++pub(crate) const O_RECHECK_SAME: usize = 0;
++pub(crate) const O_UNMAPPED: usize = 1;
++pub(crate) const O_NO_MORE: usize = 2;
++pub(crate) const O_HOSTS: usize = 3;
++pub(crate) const O_REFUSED: usize = 4;
++pub(crate) const O_STOP: usize = 5;
++pub(crate) const O_NO_VIEW: usize = 6;
++pub(crate) const O_NOT_TITLE: usize = 7;
++pub(crate) const O_SAME: usize = 8;
++pub(crate) const O_AHEAD: usize = 9;
++pub(crate) const O_UP_NEW: usize = 10;
++pub(crate) const O_UP_AGAIN: usize = 11;
++pub(crate) const O_UP_DIFFERS: usize = 12;
++pub(crate) const O_UP_UNANSWERED: usize = 13;
++pub(crate) const O_TABLED: usize = 14;
++pub(crate) const O_OTHER: usize = 15;
++/// (`VICTORY_TEX_AT_COPY`) An upload ahead asked for before this pass (at the title's copy, or by another list).
++pub(crate) const O_AHEAD_KNOWN: usize = 16;
++const NO: usize = 17;
++const OUT: [&str; NO] = [
++    "recheck_same", "unmapped", "no_more", "hosts", "refused", "stop", "no_view", "not_title", "same", "ahead", "up_new", "up_again",
++    "up_differs", "up_unanswered", "tabled", "other", "ahead_known",
++];
++const P_END: usize = P_BASE + NW * NO;
++
++/// Checks that read title memory, by memory class x shown twice x all on pages the title keeps GPU-only
++/// (`crate::texknown::gpu_only`) x found a change.
++const M_BASE: usize = P_END;
++const NM: usize = crate::refclass::N;
++const M_END: usize = M_BASE + NM * 8;
++const _: () = assert!(NM == 13, "the class names in `name` follow `crate::refclass`");
++
++/// First sights (a host copy made by the pass for a texture that had none): sent ahead / uploaded in the list, by how
++/// many frames before the pass the newest tell of ours over its bytes came, and whether that tell came before, in, or
++/// after the frame the slot was put in the queue (its descriptor written, or its memory changed).
++const F_BASE: usize = M_END;
++const NL: usize = 6;
++const LAG: [&str; NL] = ["none", "0", "1", "2_3", "4_15", "16up"];
++const ORDER: [&str; 3] = ["before", "same", "after"];
++const F_END: usize = F_BASE + 2 * NL * 3;
++
++/// (An outside reviewer's point) Each texture pass's upkeep before its walk (the queue's upkeep and the choice of the
++/// due slots, outside the pass's own clock), and its whole call; count and microseconds.
++const Q_UPKEEP: usize = F_END;
++const Q_WHOLE: usize = F_END + 1;
++
++const N: usize = F_END + 2;
++
++static ALL: [[[AtomicU64; 3]; N]; NT] = [const { [const { [const { AtomicU64::new(0) }; 3] }; N] }; NT];
++
++struct Local {
++    v: Vec<[u64; 3]>,
++    touched: Vec<u16>,
++    adds: u32,
++}
++
++thread_local! {
++    static LOCAL: RefCell<Local> = RefCell::new(Local { v: vec![[0; 3]; N], touched: Vec::new(), adds: 0 });
++}
++
++fn add_at(k: usize, bytes: u64, ns: u64) {
++    if k >= N {
++        return;
++    }
++    let t = thread_class();
++    LOCAL.with_borrow_mut(|l| {
++        let e = &mut l.v[k];
++        if e[0] == 0 && e[1] == 0 && e[2] == 0 {
++            l.touched.push(k as u16);
++        }
++        e[0] += 1;
++        e[1] += bytes;
++        e[2] += ns;
++        l.adds += 1;
++        if l.adds >= 64 {
++            l.adds = 0;
++            let Local { v, touched, .. } = l;
++            for &k in touched.iter() {
++                let e = std::mem::take(&mut v[k as usize]);
++                let a = &ALL[t][k as usize];
++                a[0].fetch_add(e[0], Relaxed);
++                a[1].fetch_add(e[1], Relaxed);
++                a[2].fetch_add(e[2], Relaxed);
++            }
++            touched.clear();
++        }
++    });
++}
++
++/// A clock reading for a later [`since`] (0 when the map is off).
++#[inline]
++pub(crate) fn now() -> u64 {
++    if !on() {
++        return 0;
++    }
++    clock()
++}
++
++fn clock() -> u64 {
++    static START: OnceLock<std::time::Instant> = OnceLock::new();
++    START.get_or_init(std::time::Instant::now).elapsed().as_nanos() as u64 + 1
++}
++
++fn since(t0: u64) -> u64 {
++    if t0 == 0 { 0 } else { clock().saturating_sub(t0) }
++}
++
++/// A refresh decided by `kind` (`R_*` below [`R_HASH`]); `t0` from [`now`].
++#[inline]
++pub(crate) fn refresh(kind: usize, bytes: usize, t0: u64) {
++    if t0 != 0 {
++        add_at(kind, bytes as u64, since(t0));
++    }
++}
++
++/// A refresh that hashed `bytes` of title memory at `at` for `why` (`H_*`); `changed`: the hash differed.
++#[inline]
++pub(crate) fn hashed(why: usize, changed: bool, at: usize, bytes: usize, t0: u64) {
++    if t0 != 0 {
++        add_at(R_HASH + 2 * why.min(NH - 1) + usize::from(changed), bytes as u64, since(t0));
++        memory(at, bytes, changed);
++    }
++}
++
++/// A check read `bytes` of title memory at `at` and found it changed or not: by the memory's class.
++pub(crate) fn memory(at: usize, bytes: usize, changed: bool) {
++    if !on() || bytes == 0 {
++        return;
++    }
++    let class = crate::refclass::class_of(at).min(NM - 1);
++    let twice = crate::inplace::shown_twice(at >> 16, (at + bytes).div_ceil(1 << 16));
++    let gpu_only = crate::texknown::gpu_only(at, bytes);
++    add_at(M_BASE + class * 8 + usize::from(twice) * 4 + usize::from(gpu_only) * 2 + usize::from(changed), bytes as u64, 0);
++}
++
++/// A conversion of `bytes` of layout `layout` that took since `t0`.
++#[inline]
++pub(crate) fn detiled(layout: &victory_formats::texture::Layout, bytes: usize, t0: u64) {
++    if t0 == 0 {
++        return;
++    }
++    let d = &layout.desc;
++    let family = match d.swizzle.0 {
++        0 => 0,
++        1 | 2 => 1,
++        5 | 6 => 2,
++        21..=23 => 3,
++        9 | 10 => 4,
++        17 | 18 | 24..=27 => 5,
++        _ => 6,
++    };
++    add_at(D_BASE + family * 2 + usize::from(d.block > 1), bytes as u64, since(t0));
++}
++
++/// The uploads' same-bytes look answered `answer` (`S_*`) reading `bytes`.
++#[inline]
++pub(crate) fn same_look(answer: usize, bytes: usize, t0: u64) {
++    if t0 != 0 {
++        add_at(S_BASE + answer.min(NS - 1), bytes as u64, since(t0));
++    }
++    LAST_SAME.set(answer as u8);
++}
++
++thread_local! {
++    /// The answer of this thread's last same-bytes look (for the pass's upload outcome).
++    static LAST_SAME: Cell<u8> = const { Cell::new(u8::MAX) };
++    /// Whether this thread's last recorded upload was the first into its host copy, and into one made again.
++    static LAST_UPLOAD: Cell<(bool, bool, bool)> = const { Cell::new((false, false, false)) };
++}
++
++/// Forgets the last same-bytes answer and upload (before a slot's look).
++pub(crate) fn forget_last() {
++    LAST_SAME.set(u8::MAX);
++    LAST_UPLOAD.set((false, false, false));
++}
++
++/// An upload's recording ended as `kind` (`U_*`) with `bytes` staged; for [`U_RECORDED`], whether it was the first
++/// upload into its host copy and whether that copy was made again after one was let go.
++#[inline]
++pub(crate) fn upload(kind: usize, bytes: u64, first: bool, again: bool, t0: u64) {
++    if t0 != 0 {
++        add_at(U_BASE + kind.min(NU - 1), bytes, since(t0));
++    }
++    if kind == U_RECORDED {
++        LAST_UPLOAD.set((true, first, again));
++    }
++}
++
++/// What came of a slot of the pass whose upload was recorded: by the look before it and the upload's kind.
++pub(crate) fn upload_outcome() -> Option<usize> {
++    let (recorded, first, again) = LAST_UPLOAD.get();
++    if !recorded {
++        return None;
++    }
++    Some(if again {
++        O_UP_AGAIN
++    } else if first {
++        O_UP_NEW
++    } else {
++        match LAST_SAME.get() as usize {
++            S_DIFFERS | S_AHEAD_DIFFERS => O_UP_DIFFERS,
++            _ => O_UP_UNANSWERED,
++        }
++    })
++}
++
++/// One due slot of the pass over textures picked by index, from its start to [`Slot::end`] (or the next slot).
++pub(crate) struct Slot {
++    why: usize,
++    t0: u64,
++    bytes: u64,
++    out: Option<usize>,
++}
++
++impl Slot {
++    /// A slot due for `why` (`W_*`; the recheck chain's look `n` is `W_RECHECK + n`).
++    pub(crate) fn begin(why: usize) -> Slot {
++        let t0 = now();
++        if t0 != 0 {
++            forget_last();
++        }
++        Slot { why: why.min(NW - 1), t0, bytes: 0, out: None }
++    }
++
++    /// Bytes this slot read or staged.
++    pub(crate) fn bytes(&mut self, bytes: u64) {
++        self.bytes += bytes;
++    }
++
++    /// What came of it.
++    pub(crate) fn end(&mut self, out: usize) {
++        if self.out.is_none() {
++            self.out = Some(out.min(NO - 1));
++        }
++    }
++}
++
++impl Drop for Slot {
++    fn drop(&mut self) {
++        if self.t0 != 0 {
++            let out = self.out.unwrap_or(O_OTHER);
++            let ns = since(self.t0);
++            add_at(P_BASE + self.why * NO + out, self.bytes, ns);
++            PASS.with_borrow_mut(|p| {
++                if let Some(p) = p.as_mut() {
++                    p[out][0] += 1;
++                    p[out][1] += ns;
++                    p[NO + self.why][0] += 1;
++                    p[NO + self.why][1] += ns;
++                    // The longest slot: [ns, outcome * NW + why] in the row after the whys.
++                    let top = &mut p[NO + NW];
++                    if ns > top[0] {
++                        *top = [ns, (out * NW + self.why) as u64];
++                    }
++                }
++            });
++        }
++    }
++}
++
++/// A decoration bake's textures (`draw.rs` `early_textures`): flushed by `flushed`, its pass done by `passed`, all
++/// of it (the card's run of its uploads waited for) by `whole`; logged when over the long-pass mark.
++pub(crate) fn bake_end(flushed: std::time::Duration, passed: std::time::Duration, whole: std::time::Duration, published: usize) {
++    if !on() {
++        return;
++    }
++    static LONG: OnceLock<u128> = OnceLock::new();
++    let long = *LONG.get_or_init(|| std::env::var("VICTORY_TEX_MAP_LONG_MS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(50));
++    if whole.as_millis() < long {
++        return;
++    }
++    let ms = |d: std::time::Duration| d.as_secs_f64() * 1e3;
++    tracing::info!(
++        "texmap long bake: {:.1} ms on thread {}, frame {}: flush {:.1}, pass {:.1}, the card's run waited for {:.1}; {published} slots published",
++        ms(whole),
++        THREADS[thread_class()],
++        crate::frame::current(),
++        ms(flushed),
++        ms(passed.saturating_sub(flushed)),
++        ms(whole.saturating_sub(passed))
++    );
++}
++
++thread_local! {
++    /// The texture pass under way on this thread: per outcome, then per why, count and ns; then the longest slot
++    /// (ns, outcome * NW + why); then the upkeep before the walk (ns).
++    static PASS: RefCell<Option<Vec<[u64; 2]>>> = const { RefCell::new(None) };
++}
++
++/// A texture pass begins its walk on this thread after `upkeep` (the queue's upkeep and the choice of the due slots,
++/// which the pass's own clock leaves out); its slots are also counted for [`pass_end`].
++pub(crate) fn pass_begin(upkeep: std::time::Duration) {
++    if on() {
++        let mut p = vec![[0; 2]; NO + NW + 2];
++        p[NO + NW + 1] = [upkeep.as_nanos() as u64, 0];
++        add_at(Q_UPKEEP, 0, upkeep.as_nanos() as u64);
++        PASS.set(Some(p));
++    }
++}
++
++/// The pass ends after `took` of its walk and `whole` of the call: one whose whole call is over
++/// `VICTORY_TEX_MAP_LONG_MS` (default 50) is logged with what its slots took, its upkeep and its longest slot
++/// (`texmap long pass ...`), for the frames over 150 ms (the stutter report: most are texture passes in one list).
++pub(crate) fn pass_end(kind: &str, took: std::time::Duration, whole: std::time::Duration, due: usize, walked: usize, served: bool) {
++    let Some(p) = PASS.take() else { return };
++    add_at(Q_WHOLE, 0, whole.as_nanos() as u64);
++    static LONG: OnceLock<u128> = OnceLock::new();
++    let long = *LONG.get_or_init(|| std::env::var("VICTORY_TEX_MAP_LONG_MS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(50));
++    if whole.as_millis() < long {
++        return;
++    }
++    let [top_ns, top_kind] = p[NO + NW];
++    let upkeep_ns = p[NO + NW + 1][0];
++    let top = format!(
++        "the longest slot {:.1} ms ({} due for {})",
++        top_ns as f64 / 1e6,
++        OUT[(top_kind as usize / NW).min(NO - 1)],
++        WHY[(top_kind as usize % NW).min(NW - 1)]
++    );
++    let p = &p[..NO + NW];
++    let mut text = String::new();
++    let slots_ns: u64 = p[..NO].iter().map(|e| e[1]).sum();
++    let mut why_said = false;
++    for (i, e) in p.iter().enumerate() {
++        if e[0] == 0 {
++            continue;
++        }
++        let name = if i < NO { OUT[i] } else { WHY[i - NO] };
++        if i >= NO && !why_said {
++            why_said = true;
++            text.push_str(" | due for:");
++        }
++        text.push_str(&format!(" {name}={},{:.1}", e[0], e[1] as f64 / 1e6));
++    }
++    tracing::info!(
++        "texmap long pass: {kind} {:.1} ms on thread {}, frame {}, {due} due, {walked} walked, served {served}; slots {:.1} ms; what came of them (count,ms):{text} || whole call {:.1} ms, upkeep before the walk {:.1} ms, {top}",
++        took.as_secs_f64() * 1e3,
++        THREADS[thread_class()],
++        crate::frame::current(),
++        slots_ns as f64 / 1e6,
++        whole.as_secs_f64() * 1e3,
++        upkeep_ns as f64 / 1e6
++    );
++}
++
++/// The tells' generation at the start of each of the last frames (frame, generation), for [`first_sight`].
++static FRAME_GENS: std::sync::Mutex<std::collections::VecDeque<(u64, u64)>> = std::sync::Mutex::new(std::collections::VecDeque::new());
++
++/// Every frame (from the frame line): the frame and the tells' generation now.
++fn frame_tick() {
++    let frame = crate::frame::current();
++    let mut g = FRAME_GENS.lock().unwrap_or_else(|e| e.into_inner());
++    if g.back().is_some_and(|&(f, _)| f == frame) {
++        return;
++    }
++    g.push_back((frame, crate::textold::now()));
++    if g.len() > 1024 {
++        g.pop_front();
++    }
++}
++
++/// The frame a tell of generation `generation` came in (`None`: older than the frames kept). A tell takes the
++/// generation one above the one before it, so it came in the last frame that began below it.
++fn frame_of(generation: u64) -> Option<u64> {
++    let g = FRAME_GENS.lock().unwrap_or_else(|e| e.into_inner());
++    let i = g.partition_point(|&(_, start)| start < generation);
++    (i > 0).then(|| g[i - 1].0)
++}
++
++/// (Lead's item 1) A first sight in the pass: `ahead` (sent to the copy queue) or uploaded in the list, of title
++/// memory `[at, at + len)`, whose slot was put in the queue in frame `written`: when our newest tell over its bytes came.
++pub(crate) fn first_sight(ahead: bool, at: u64, len: u64, written: u64) {
++    if !on() || !crate::textold::recording() || len == 0 {
++        return;
++    }
++    let look = crate::textold::look(at as usize, len as usize, 0);
++    let frame = crate::frame::current();
++    let tell = if look.whole && look.newest != 0 { frame_of(look.newest) } else { None };
++    let (lag, order) = match tell {
++        None => (0, 1),
++        Some(t) => {
++            let lag = match frame.saturating_sub(t) {
++                0 => 1,
++                1 => 2,
++                2..=3 => 3,
++                4..=15 => 4,
++                _ => 5,
++            };
++            (lag, if written == 0 || t == written { 1 } else if t < written { 0 } else { 2 })
++        }
++    };
++    add_at(F_BASE + usize::from(!ahead) * NL * 3 + lag * 3 + order, len, 0);
++}
++
++/// The second's line (from the meter thread or the frame line): every count since the last line, by thread.
++pub(crate) fn line() {
++    if !on() {
++        return;
++    }
++    frame_tick();
++    static LAST: std::sync::Mutex<(u64, u64)> = std::sync::Mutex::new((0, 0));
++    let now_ms = crate::host::now_ms();
++    let frame = crate::frame::current();
++    let frames = {
++        let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
++        if last.0 != 0 && now_ms < last.0 + 1000 {
++            return;
++        }
++        let frames = frame.saturating_sub(last.1);
++        *last = (now_ms, frame);
++        frames
++    };
++    let mut text = String::with_capacity(4096);
++    for (t, prefix) in THREADS.iter().enumerate() {
++        for k in 0..N {
++            let a = &ALL[t][k];
++            let n = a[0].swap(0, Relaxed);
++            let b = a[1].swap(0, Relaxed);
++            let ns = a[2].swap(0, Relaxed);
++            if n == 0 {
++                continue;
++            }
++            text.push_str(&format!(" {prefix}.{}={n},{b},{}", name(k), ns / 1000));
++        }
++    }
++    let phase = match crate::texknown::phase() {
++        Some(true) => "on",
++        Some(false) => "off",
++        None => "-",
++    };
++    // The `VICTORY_AB` switches on now, a bit each (as the "A/B phase" lines number them).
++    #[cfg(feature = "diagnostics")]
++    let bits = crate::ab::bits();
++    #[cfg(not(feature = "diagnostics"))]
++    let bits = 0;
++    tracing::info!("texmap frames={frames} known={phase} ab={bits}{text}");
++}
++
++fn name(k: usize) -> String {
++    if k < R_HASH {
++        format!("r_{}", R_NAMES[k])
++    } else if k < R_END {
++        let i = k - R_HASH;
++        format!("r_hash_{}_{}", HASH_WHY[i / 2], if i % 2 == 1 { "changed" } else { "same" })
++    } else if k < D_END {
++        let i = k - D_BASE;
++        format!("d_{}{}", DETILE[i / 2], if i % 2 == 1 { "_bc" } else { "" })
++    } else if k < S_END {
++        format!("s_{}", SAME[k - S_BASE])
++    } else if k < U_END {
++        format!("u_{}", UPLOAD[k - U_BASE])
++    } else if k < P_END {
++        let i = k - P_BASE;
++        format!("p_{}_{}", WHY[i / NO], OUT[i % NO])
++    } else if k == Q_UPKEEP {
++        "q_upkeep".to_string()
++    } else if k == Q_WHOLE {
++        "q_whole_call".to_string()
++    } else if k >= F_BASE {
++        let i = k - F_BASE;
++        format!("f_{}_{}_{}", if i / (NL * 3) == 0 { "ahead" } else { "inlist" }, LAG[(i / 3) % NL], ORDER[i % 3])
++    } else {
++        let i = k - M_BASE;
++        // `crate::refclass`'s classes, in its order.
++        const CLASSES: [&str; 13] =
++            ["pool", "de", "de_holes", "wc", "own", "views", "desc", "cached", "ffx", "below", "elsewhere", "inplace", "textures"];
++        let class = CLASSES.get(i / 8).copied().unwrap_or("class");
++        format!(
++            "m_{}{}{}_{}",
++            class,
++            if (i / 4) % 2 == 1 { "_twice" } else { "" },
++            if (i / 2) % 2 == 1 { "_gpuonly" } else { "" },
++            if i % 2 == 1 { "changed" } else { "nothing" }
++        )
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn every_kind_has_a_name_and_names_differ() {
++        let names: Vec<String> = (0..N).map(name).collect();
++        let mut sorted = names.clone();
++        sorted.sort();
++        sorted.dedup();
++        assert_eq!(sorted.len(), names.len(), "two kinds share a name");
++        assert!(names.iter().all(|n| !n.contains(' ') && !n.contains('=') && !n.contains(',')));
++        assert_eq!(name(P_BASE + W_RECHECK * NO + O_RECHECK_SAME), "p_recheck0_recheck_same");
++        assert_eq!(name(R_HASH + 2 * H_TURN), "r_hash_turn_same");
++        assert_eq!(name(F_BASE), "f_ahead_none_before");
++        assert_eq!(name(F_END - 1), "f_inlist_16up_after");
++        assert_eq!((name(Q_UPKEEP), name(Q_WHOLE), N), ("q_upkeep".to_string(), "q_whole_call".to_string(), Q_WHOLE + 1));
++    }
++
++    #[test]
++    fn a_tell_is_put_in_the_frame_it_came_in() {
++        {
++            let mut g = FRAME_GENS.lock().unwrap();
++            g.clear();
++            g.extend([(10, 100), (11, 150), (12, 150), (13, 400)]);
++        }
++        // A tell of generation 100 came before frame 10 began (its start already counts it).
++        assert_eq!(frame_of(100), None);
++        assert_eq!(frame_of(101), Some(10));
++        assert_eq!(frame_of(150), Some(10));
++        assert_eq!(frame_of(151), Some(12));
++        assert_eq!(frame_of(10_000), Some(13));
++        FRAME_GENS.lock().unwrap().clear();
++    }
++
++    #[test]
++    fn an_upload_outcome_follows_its_look() {
++        forget_last();
++        assert_eq!(upload_outcome(), None);
++        same_look(S_DIFFERS, 10, 0);
++        upload(U_RECORDED, 10, false, false, 0);
++        assert_eq!(upload_outcome(), Some(O_UP_DIFFERS));
++        forget_last();
++        same_look(S_NO_HOLDS, 0, 0);
++        upload(U_RECORDED, 10, false, false, 0);
++        assert_eq!(upload_outcome(), Some(O_UP_UNANSWERED));
++        forget_last();
++        same_look(S_NO_COPY, 0, 0);
++        upload(U_RECORDED, 10, true, true, 0);
++        assert_eq!(upload_outcome(), Some(O_UP_AGAIN));
++        forget_last();
++        upload(U_RECORDED, 10, true, false, 0);
++        assert_eq!(upload_outcome(), Some(O_UP_NEW));
++    }
++}
+diff --git a/crates/victory-gpu/src/textold.rs b/crates/victory-gpu/src/textold.rs
+index f12be6b..a6a988c 100644
+--- a/crates/victory-gpu/src/textold.rs
++++ b/crates/victory-gpu/src/textold.rs
+@@ -64,9 +64,23 @@ pub(crate) fn mode() -> u8 {
+     own()
+ }
+ 
+-/// Tells are recorded: the switch is set, or named in `VICTORY_AB`.
++/// Tells are recorded: the switch is set, or named in `VICTORY_AB`; or (engineer NT1) `VICTORY_TEX_KNOWN` is, which
++/// reads the tells of our own writers only ([`full`]).
+ #[inline]
+ pub(crate) fn configured() -> bool {
++    static C: OnceLock<bool> = OnceLock::new();
++    *C.get_or_init(|| full() || crate::texknown::configured())
++}
++
++/// (NT1) [`full`], for the places that read the tells as `VICTORY_TEX_TOLD`'s (all writers told).
++#[inline]
++pub(crate) fn full_configured() -> bool {
++    full()
++}
++
++/// (NT1) `VICTORY_TEX_TOLD` itself is set or named: the title's hooked writers' tells are recorded too.
++#[inline]
++fn full() -> bool {
+     static C: OnceLock<bool> = OnceLock::new();
+     *C.get_or_init(|| {
+         #[cfg(feature = "diagnostics")]
+@@ -237,6 +251,13 @@ pub(crate) fn told(at: usize, len: usize, src: u8) {
+     if tracing_on() {
+         trace(at, len, SRC_NAMES[src as usize & 7]);
+     }
++    // (NT1) Recorded for `VICTORY_TEX_KNOWN` alone: only our own writers' tells (the title's hooked writers cannot
++    // write the GPU-only pages that rule looks at, and tell thousands of times a frame). Asked first, so that the
++    // title's threads in its hooked writers do no more here than without the switch (`nt-map1-x-city` died in the
++    // title's init inside a hooked writer's stub; cause not known, this rules us out there).
++    if matches!(src, S_HOOK | S_BEFORE | S_CARD) && !full() {
++        return;
++    }
+     if len == 0 || !recording() {
+         return;
+     }
+@@ -814,6 +835,16 @@ pub(crate) fn sample(n: u64) -> bool {
+     K.fetch_add(1, Relaxed).is_multiple_of(n)
+ }
+ 
++/// (Engineer NT1, `VICTORY_TEX_KNOWN`) The tells' generation the bytes the host copy `serial` holds were read at
++/// (`None`: not known).
++pub(crate) fn held_generation(serial: u64) -> Option<u64> {
++    if !recording() {
++        return None;
++    }
++    let h = HELD.lock().unwrap_or_else(|e| e.into_inner());
++    h.as_ref()?.get(&serial).map(|x| x.generation).filter(|&g| g != 0)
++}
++
+ /// Whether the host copy `serial` holds what `[at, at + len)` holds now by the tells: `Some(true)` no tell since its
+ /// bytes were read, `Some(false)` told since, `None` not known.
+ pub(crate) fn held_same(serial: u64, at: usize, len: usize) -> Option<bool> {
+@@ -973,7 +1004,9 @@ pub(crate) fn fault(at: usize, rip: usize) {
+     if tracing_on() {
+         trace(at, 1, &format!("the title's write faulted on a guard, code {}", rip_text(rip)));
+     }
+-    if !configured() {
++    // (NT1) Only for `VICTORY_TEX_TOLD`'s verify (it names the code of untold changes); `VICTORY_TEX_KNOWN` alone does
++    // nothing in the guard handler on the title's threads.
++    if !full() {
+         return;
+     }
+     // (verify, T6) A store of the title's CPU into a page a wrong answer named: logged with its code.
+diff --git a/crates/victory-gpu/src/texture.rs b/crates/victory-gpu/src/texture.rs
+index a20cd7e..9a71c14 100644
+--- a/crates/victory-gpu/src/texture.rs
++++ b/crates/victory-gpu/src/texture.rs
+@@ -141,6 +141,9 @@ struct Last {
+     told_gen: u64,
+     told_frame: u64,
+     told_off: bool,
++    /// (Engineer NT1, `VICTORY_TEX_MAP`) The frame of its first check under the guard (0: none yet): a hash in the
++    /// `HOT_FRAMES` after it is counted as "young", a later one at every check as "hot".
++    first_checked: u64,
+ }
+ 
+ /// (Fox port round 1, foxhound v0.8 `texture.rs:123-137`.) Whether a linear plane the CPU
+@@ -1078,6 +1081,15 @@ pub(crate) struct Digest(u128);
+ /// texture the title placed there may be no memory of the larger ones, and
+ /// what lies there is another texture's. (After victory-amd 4436f8f1.)
+ pub(crate) fn upload_from(list: &HostList, resource: This, first: u32) {
++    // (Engineer NT1, `VICTORY_TEX_MAP=1`) The recording timed, and how it ended; the first upload into its host copy
++    // and whether that copy was made again after one was let go are known only when it is recorded.
++    let t0 = crate::texmap::now();
++    let mut ended = (crate::texmap::U_LEFT, 0u64, false, false);
++    upload_from_timed(list, resource, first, &mut ended);
++    crate::texmap::upload(ended.0, ended.1, ended.2, ended.3, t0);
++}
++
++fn upload_from_timed(list: &HostList, resource: This, first: u32, ended: &mut (usize, u64, bool, bool)) {
+     let first = if crate::resource::held_only() { first } else { 0 };
+     let host_written = HOST_WRITTEN
+         .lock()
+@@ -1114,6 +1126,23 @@ pub(crate) fn upload_from(list: &HostList, resource: This, first: u32) {
+     let texture = &copy.texture;
+     ta::sub_lap(ta::F_HOST_COPY);
+     // (Engineer D2) Apart: the wait for an upload ahead of this copy that is on its way (`f_listed`).
++    // (Engineer NT1, `VICTORY_TEX_LISTED_CARD`) Out of a bake: only until it is on the copy queue; the upload is the
++    // job's, as when the list waited for it to land and found the texture uploaded, and the list's submission waits
++    // for its copy on the card. (No check of the staging buffer at this submission: the copy may still read it.)
++    if ahead::on_card()
++        && !BAKING.get()
++        && let Some(staging) = ahead::listed_on_card(list, &copy)
++    {
++        ta::sub_lap(ta::F_LISTED);
++        use std::sync::atomic::Ordering::Relaxed;
++        if PICKING.get().is_none() {
++            // A draw samples it through a table: kept and checked from here on (the next list that samples it).
++            staging.once.store(false, Relaxed);
++        }
++        staging.used.store(crate::host::moment(), Relaxed);
++        *ended = (crate::texmap::U_ON_CARD, staging.bytes, false, false);
++        return;
++    }
+     ahead::listed(&copy);
+     ta::sub_lap(ta::F_LISTED);
+     let Some(staging) = staging(resource, &copy, first) else {
+@@ -1139,6 +1168,7 @@ pub(crate) fn upload_from(list: &HostList, resource: This, first: u32) {
+     {
+         BAKE_SKIPPED[0].fetch_add(1, Relaxed);
+         BAKE_SKIPPED[1].fetch_add(staging.bytes, Relaxed);
++        *ended = (crate::texmap::U_CLEAN, staging.bytes, false, false);
+         list.defer_texture(staging);
+         ta::sub_count(ta::O_BAKE_DELTA, 1);
+         ta::sub_lap(ta::F_CHECKS);
+@@ -1184,6 +1214,7 @@ pub(crate) fn upload_from(list: &HostList, resource: This, first: u32) {
+     // concurrent frames never overwrite each other or stall on staging hashes.
+     if staging.movie_plane() {
+         ta::sub_count(ta::O_PLANE, 1);
++        *ended = (crate::texmap::U_PLANE, staging.bytes, false, false);
+         let (at, len) = staging.memory();
+         let footprint = staging.footprints[0].Footprint;
+         let pitch = footprint.RowPitch as usize;
+@@ -1228,6 +1259,7 @@ pub(crate) fn upload_from(list: &HostList, resource: This, first: u32) {
+     if !baking && staging.uploaded.load(Relaxed) && !staging.dirty.load(Relaxed) {
+         #[cfg(feature = "diagnostics")]
+         crate::copystat::add(crate::copystat::C::TexSkipped, 1);
++        *ended = (crate::texmap::U_CLEAN, staging.bytes, false, false);
+         list.defer_texture(staging);
+         ta::sub_count(ta::O_CLEAN, 1);
+         ta::sub_lap(ta::F_CHECKS);
+@@ -1244,6 +1276,7 @@ pub(crate) fn upload_from(list: &HostList, resource: This, first: u32) {
+         staging.expected.store(there, Relaxed);
+     }
+     let _first = copy.uploads.fetch_add(1, Relaxed) == 0;
++    *ended = (crate::texmap::U_RECORDED, staging.bytes, _first, _first && copy.remade.load(Relaxed));
+     #[cfg(feature = "diagnostics")]
+     let (_was_uploaded, _was_clean) = (staging.uploaded.load(Relaxed), !staging.dirty.load(Relaxed));
+     ta::sub_lap(ta::F_CHECKS);
+@@ -1902,6 +1935,9 @@ impl Staging {
+     }
+ 
+     fn refresh_timed(&self) -> usize {
++        // (Engineer NT1, `VICTORY_TEX_MAP=1`) What decided this refresh, counted at each way out (0: off).
++        use crate::texmap as tm;
++        let t0 = tm::now();
+         let size = self.read;
+         let start = self.memory as usize;
+         // (Engineer R3, `VICTORY_SECTION_CARD`) Pages the card wrote through copies sharing them land first.
+@@ -1911,15 +1947,27 @@ impl Staging {
+         let exact = self.exact.swap(false, std::sync::atomic::Ordering::Relaxed);
+         let alone = self.once.load(std::sync::atomic::Ordering::Relaxed);
+         if alone && !exact && last.hash.is_some() {
++            tm::refresh(tm::R_ALONE_DONE, 0, t0);
+             return 0;
+         }
++        // (NT1) Why the memory is hashed below, if it is: a first read unless something else is found.
++        let first_read = last.hash.is_none();
++        let mut hash_why = if first_read {
++            tm::H_FIRST
++        } else if exact {
++            tm::H_EXACT
++        } else {
++            tm::H_UNGUARDED
++        };
+         self.fill_began.store(crate::watch::asking_now(), std::sync::atomic::Ordering::Relaxed);
+         // (Engineer T, `VICTORY_LOCK_TELL`) Write windows open across frames: logged, told again with `1`.
+         crate::lockmeter::lock_tell_tick();
+         // (Round 28B, `VICTORY_WC_INPLACE=1`) In the in-place wc arena: no write watch, no guard (the card's memory):
+         // told changed, or not.
+         if crate::wcinplace::live() && crate::wcinplace::contains(start, size) {
+-            return self.refresh_in_place(last, size, exact);
++            let read = self.refresh_in_place(last, size, exact);
++            tm::refresh(tm::R_INPLACE, read, t0);
++            return read;
+         }
+         // (Engineer T, `VICTORY_TEX_TOLD`) What the tells say of the texture's memory since its bytes were last read.
+         let mut told = Told::new(self, last, alone, exact);
+@@ -1942,6 +1990,7 @@ impl Staging {
+                 if untracked {
+                     crate::pagekinds::refresh_spared(start, size, last.hot_until);
+                 }
++                tm::refresh(tm::R_WATCHED_CLEAN, 0, t0);
+                 return 0;
+             }
+             last.asked = now;
+@@ -1966,6 +2015,7 @@ impl Staging {
+             told.read_at(last, g0);
+             #[cfg(feature = "diagnostics")]
+             crate::copystat::add(crate::copystat::C::TexWatched, size as u64);
++            tm::refresh(tm::R_WATCHED_READ, size, t0);
+             return size;
+         }
+         told.seen_view(self, last);
+@@ -1991,9 +2041,13 @@ impl Staging {
+                     }
+                 }
+                 crate::textold::passed();
++                tm::refresh(tm::R_TOLD_PASS, 0, t0);
+                 return 0;
+             }
+             told.net = true;
++            if !first_read {
++                hash_why = tm::H_TOLD;
++            }
+         }
+         // View memory has no write-watch, and a texture there was hashed
+         // whole at every check: 229 MB and 51 ms a frame in a gameplay view
+@@ -2008,6 +2062,14 @@ impl Staging {
+         static GUARD: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+         // The guard saw no write: a change the hash finds came another way.
+         let mut blind = false;
++        // (NT1, `VICTORY_TEX_KNOWN`) The hash below is one the rule would have left out (`check`), or the net's
++        // (`1`): what it finds is compared with the rule. (Whether the net's, and the read's generation.)
++        let mut known_check: Option<(bool, u64)> = None;
++        let known_checked = |changed: bool, known_check: Option<(bool, u64)>| {
++            if let Some((net, since)) = known_check {
++                crate::texknown::checked(crate::texknown::SITE_REFRESH, net, changed, start, size, since);
++            }
++        };
+         if !alone
+             && !told.decides()
+             && *GUARD.get_or_init(|| std::env::var_os("VICTORY_TEXTURE_GUARD").is_none_or(|v| v != "0"))
+@@ -2023,13 +2085,46 @@ impl Staging {
+             // frames on changes before the hash has ever caught it.
+             if last.hot_until == 0 {
+                 last.hot_until = frame + HOT_FRAMES;
++                last.first_checked = frame;
+             }
+             let hot = hot_textures() && frame < last.hot_until;
++            // (Engineer NT1, `VICTORY_TEX_KNOWN`) A hash for its turn, young or hot frames, of memory the title keeps
++            // GPU-only, with no write of ours told over it since it was read: left out (`1`; the safety net's turn
++            // hashed all the same), or hashed and compared with the rule (`check`).
++            let known_mode = crate::texknown::mode();
++            if known_mode != 0 && !exact && !first_read && unwritten && (turn || hot) && !told.force() {
++                let since = last.told_gen;
++                let known = crate::texknown::rule(start, size, since);
++                crate::texknown::asked(crate::texknown::SITE_REFRESH, known, size);
++                if known == crate::texknown::Known::Quiet {
++                    let net = known_mode == 1 && crate::textold::net_turn(start, size);
++                    if known_mode == 1 && !net {
++                        tm::refresh(tm::R_KNOWN_PASS, 0, t0);
++                        return 0;
++                    }
++                    known_check = Some((net, since));
++                }
++            }
+             // (`VICTORY_TEX_TOLD=verify`) Where a tell says changed, looked at all the same.
+             if !exact && unwritten && !turn && !hot && !told.force() {
+                 told.unasked();
++                tm::refresh(tm::R_GUARD_PASS, 0, t0);
+                 return 0;
+             }
++            // (NT1) Why it is hashed.
++            if !first_read && !exact {
++                hash_why = if !unwritten {
++                    tm::H_GUARD
++                } else if hot && frame < last.first_checked.saturating_add(HOT_FRAMES) {
++                    tm::H_YOUNG
++                } else if hot {
++                    tm::H_HOT
++                } else if turn {
++                    tm::H_TURN
++                } else {
++                    tm::H_TOLD
++                };
++            }
+             blind = unwritten;
+             told.why = if exact || !unwritten {
+                 crate::textold::Why::Guard
+@@ -2058,7 +2153,9 @@ impl Staging {
+             // texture is read through the kernel instead, whole or not at
+             // all (`no_wait`).
+             let Some(mapped) = crate::watch::title_memory_reading_now_in(start, size) else {
+-                return self.refresh_unlocked(last, size, &told);
++                let read = self.refresh_unlocked(last, size, &told);
++                tm::refresh(tm::R_UNLOCKED, read, t0);
++                return read;
+             };
+             mapped
+         } else {
+@@ -2077,6 +2174,7 @@ impl Staging {
+             // (Engineer T) With the tells the pages' arrival is told: read at once then.
+             let frame = crate::frame::current();
+             if !exact && !told.force() && !told.decides() && last.partial.is_some_and(|at| frame < at + 30) {
++                tm::refresh(tm::R_PARTIAL_SKIP, 0, t0);
+                 return 0;
+             }
+             last.partial = Some(frame);
+@@ -2105,6 +2203,8 @@ impl Staging {
+                 found_blind(last);
+             }
+             told.hashed(last, g0, differs, true);
++            tm::hashed(if first_read { tm::H_FIRST } else { tm::H_PARTIAL }, differs, start, size, t0);
++            known_checked(differs, known_check);
+             return size;
+         }
+         // (V2, `VICTORY_SOFT_VIEWS`) A texture with pages in views the runtime
+@@ -2123,6 +2223,8 @@ impl Staging {
+                 }
+                 if last.hash == Some(hash) {
+                     told.hashed(last, g0, false, false);
++                    tm::hashed(hash_why, false, start, size, t0);
++                    known_checked(false, known_check);
+                     return size;
+                 }
+                 last.hash = Some(hash);
+@@ -2131,6 +2233,8 @@ impl Staging {
+                 told.hashed(last, g0, true, false);
+                 #[cfg(feature = "diagnostics")]
+                 crate::copystat::add(crate::copystat::C::TexChanged, size as u64);
++                tm::hashed(hash_why, true, start, size, t0);
++                known_checked(true, known_check);
+                 size
+             });
+         }
+@@ -2150,6 +2254,8 @@ impl Staging {
+             // (Round 33, `VICTORY_TOLD_WC3_TAKE_GUARD=1`) Read in place: its end against wc mode 3's baselines.
+             crate::ledger::wc3_taken(self.memory as usize, self.memory, size);
+             told.hashed(last, g0, false, false);
++            tm::hashed(hash_why, false, start, size, t0);
++            known_checked(false, known_check);
+             return size;
+         }
+         last.hash = Some(hash);
+@@ -2160,6 +2266,8 @@ impl Staging {
+         crate::ledger::wc3_taken(self.memory as usize, self.memory, size);
+         #[cfg(feature = "diagnostics")]
+         crate::copystat::add(crate::copystat::C::TexChanged, size as u64);
++        tm::hashed(hash_why, true, start, size, t0);
++        known_checked(true, known_check);
+         size
+     }
+ 
+@@ -2330,6 +2438,13 @@ impl Staging {
+ 
+     /// Detiles `tiled` (the texture's memory) into the staging buffer.
+     fn detile(&self, tiled: &[u8]) {
++        // (Engineer NT1, `VICTORY_TEX_MAP=1`) The conversion, timed by layout.
++        let t0 = crate::texmap::now();
++        self.detile_timed(tiled);
++        crate::texmap::detiled(&self.layout, tiled.len(), t0);
++    }
++
++    fn detile_timed(&self, tiled: &[u8]) {
+         self.dirty.store(true, std::sync::atomic::Ordering::Relaxed);
+         self.filled_at.store(self.fill_began.load(std::sync::atomic::Ordering::Relaxed), std::sync::atomic::Ordering::Relaxed);
+         // Levels on demand: which levels are the title's is judged here,
+@@ -2538,7 +2653,16 @@ pub(crate) fn look_ahead(resource: This, first: u32, most: usize) -> Option<Look
+ /// [`Ahead::Only`] where the read made ahead does not apply.
+ pub(crate) fn unchanged_with(resource: This, first: u32, ahead: Ahead<'_>) -> Option<(bool, bool)> {
+     let only = matches!(ahead, Ahead::Only(_));
++    // (Engineer NT1, `VICTORY_TEX_MAP=1`) The look's answer, counted (not for a verify-only read made ahead).
++    use crate::texmap as tm;
++    let t0 = if only { 0 } else { tm::now() };
++    let answered = |answer: usize, bytes: usize| {
++        if !only {
++            tm::same_look(answer, bytes, t0);
++        }
++    };
+     if !same_looks() {
++        answered(tm::S_OFF, 0);
+         return (!only).then_some((false, false));
+     }
+     // (Engineer D1, `VICTORY_TEX_AHEAD_SPLIT`) The answers counted while the texture pass runs on this thread.
+@@ -2550,27 +2674,33 @@ pub(crate) fn unchanged_with(resource: This, first: u32, ahead: Ahead<'_>) -> Op
+     };
+     let Some(copy) = crate::resource::made_copy(resource) else {
+         count(ta::O_SAME_NO_COPY);
++        answered(tm::S_NO_COPY, 0);
+         return Some((false, false));
+     };
+     let Some((from, held)) = *copy.holds.lock().unwrap_or_else(|e| e.into_inner()) else {
+         count(ta::O_SAME_NO_HOLDS);
++        answered(tm::S_NO_HOLDS, 0);
+         return Some((false, false));
+     };
+     count(ta::O_SAME_HELD);
+     let Some((memory, desc)) = crate::resource::texture_memory(resource) else {
++        answered(tm::S_UNREAD, 0);
+         return Some((false, false));
+     };
+     let Some(layout) = crate::resource::texture_layout(&desc) else {
++        answered(tm::S_UNREAD, 0);
+         return Some((false, false));
+     };
+     let layout = &layout.planes[0].layout;
+     if from > crate::resource::read_from(layout, first).max(copy.base) {
++        answered(tm::S_LEVEL, 0);
+         return Some((false, false));
+     }
+     let size = layout.bytes_from(from) as usize;
+     // (coder K, `VICTORY_GPU_ONLY=1`) All on pages the title keeps GPU-only, and no known write since the held
+     // bytes were read: unchanged, nothing read.
+     if let Some(same) = crate::pagekinds::unchanged_by_rule(memory as usize, size, copy.serial) {
++        answered(tm::S_RULE, 0);
+         return Some((same, false));
+     }
+     // (Engineer D2) The digest of the bytes read ahead, compared with what the copy holds NOW.
+@@ -2586,6 +2716,7 @@ pub(crate) fn unchanged_with(resource: This, first: u32, ahead: Ahead<'_>) -> Op
+                 crate::pagekinds::held(copy.serial, asked);
+             }
+         }
++        answered(if same { tm::S_AHEAD_SAME } else { tm::S_AHEAD_DIFFERS }, size);
+         return Some((same, true));
+     }
+     if only {
+@@ -2599,21 +2730,45 @@ pub(crate) fn unchanged_with(resource: This, first: u32, ahead: Ahead<'_>) -> Op
+     let trusted = told == Some(true) && crate::textold::mode() == 1 && !crate::textold::sample(32);
+     if trusted && !crate::textold::audit() {
+         crate::textold::unchanged_look(told, true, 0);
++        answered(tm::S_TOLD, 0);
++        return Some((true, false));
++    }
++    // (Engineer NT1, `VICTORY_TEX_KNOWN`) Memory the title keeps GPU-only with no write of ours told over it since
++    // the held bytes were read: the same (`1`: nothing read; `check`: read all the same and compared).
++    let known_mode = crate::texknown::mode();
++    let (known, known_since) = if known_mode != 0 {
++        let since = crate::textold::held_generation(copy.serial).unwrap_or(0);
++        let known = crate::texknown::rule(memory as usize, size, since);
++        crate::texknown::asked(crate::texknown::SITE_SAME, known, size);
++        (known, since)
++    } else {
++        (crate::texknown::Known::No, 0)
++    };
++    if known == crate::texknown::Known::Quiet && known_mode == 1 {
++        answered(tm::S_KNOWN, 0);
+         return Some((true, false));
+     }
+     let asked = crate::watch::asking_now();
+     let same = with_read(size, |read| {
+         if crate::host::read_there(memory, read) == 0 {
++            answered(tm::S_UNREAD, 0);
+             return trusted;
+         }
+         let same = digest(read) == held;
++        answered(if same { tm::S_SAME } else { tm::S_DIFFERS }, size);
++        tm::memory(memory as usize, size, !same);
++        if known == crate::texknown::Known::Quiet && known_mode == 2 {
++            crate::texknown::checked(crate::texknown::SITE_SAME, false, !same, memory as usize, size, known_since);
++        }
+         ta::sub_count(if same { ta::O_SAME_YES } else { ta::O_SAME_DIFFERS }, 1);
+         // (coder K) What the copy holds is what title memory held at this asking.
+         if same {
+             crate::pagekinds::held(copy.serial, asked);
+         }
+         // (Engineer T, `VICTORY_TEX_TOLD`) Counted: an upload's look whether the host copy holds the bytes.
+-        if crate::textold::configured() {
++        // (NT1) Only with `VICTORY_TEX_TOLD` itself: for `VICTORY_TEX_KNOWN` alone the title's hooked writers are not
++        // told, so the tells' answer over memory the title's CPU writes says nothing (that rule asks `gpu_only`).
++        if crate::textold::full_configured() {
+             crate::textold::unchanged_look(told, same, size);
+             // The tells said the same and were wrong: the texture and who wrote it, named.
+             if told == Some(true) && !same {
+diff --git a/crates/victory-gpu/src/texture/ahead.rs b/crates/victory-gpu/src/texture/ahead.rs
+index 15d090c..24a9882 100644
+--- a/crates/victory-gpu/src/texture/ahead.rs
++++ b/crates/victory-gpu/src/texture/ahead.rs
+@@ -74,9 +74,40 @@ pub(crate) struct Job {
+     asked: std::time::Instant,
+     /// What to do when it has run; `None`: it has.
+     then: Mutex<Option<Vec<Box<dyn FnOnce() + Send>>>>,
++    /// (Engineer NT1, `VICTORY_TEX_LISTED_CARD`) Where its copy is on the copy queue once submitted: the worker's
++    /// fence and the value signalled behind the copy ([`Q_ON`]).
++    on_queue: OnceLock<(CardFence, u64)>,
++    /// (NT1) [`Q_NOT`] yet on the copy queue, [`Q_ON`] it, [`Q_NEVER`] (its submission failed).
++    queued: AtomicU8,
++    /// (NT1) When its completion began (the worker saw the copy run).
++    landed: OnceLock<std::time::Instant>,
+ }
+ 
++/// (NT1) [`Job::queued`].
++const Q_NOT: u8 = 0;
++const Q_ON: u8 = 1;
++const Q_NEVER: u8 = 2;
++
++/// (NT1) A fence of the copy queue's workers, for the host's queue to wait on.
++pub(crate) struct CardFence(ID3D12Fence);
++// SAFETY: a fence is free-threaded.
++unsafe impl Send for CardFence {}
++// SAFETY: as above.
++unsafe impl Sync for CardFence {}
++
+ impl Job {
++    fn new(staging: Arc<Staging>, copy: Arc<HostTexture>) -> Job {
++        Job {
++            staging,
++            copy,
++            asked: std::time::Instant::now(),
++            then: Mutex::new(Some(Vec::new())),
++            on_queue: OnceLock::new(),
++            queued: AtomicU8::new(Q_NOT),
++            landed: OnceLock::new(),
++        }
++    }
++
+     /// Calls `f` when the copy has run: now if it has.
+     pub(crate) fn then(&self, f: impl FnOnce() + Send + 'static) {
+         let mut then = self.then.lock().unwrap_or_else(|e| e.into_inner());
+@@ -194,7 +225,7 @@ fn claim(resource: This, first: u32, there: u64) -> Option<Taken> {
+     if super::no_wait() && super::fill_unlocked() {
+         staging.expected.store(if there == u64::MAX { super::mapped_bytes(staging.memory, staging.read) } else { there }, Relaxed);
+     }
+-    let job = Arc::new(Job { staging, copy, asked: std::time::Instant::now(), then: Mutex::new(Some(Vec::new())) });
++    let job = Arc::new(Job::new(staging, copy));
+     {
+         let mut way = ON_THEIR_WAY.lock().unwrap_or_else(|e| e.into_inner());
+         // (U6) A list came since the asking above, found nothing on its way to wait for and took the texture over
+@@ -253,6 +284,15 @@ fn wait_or_take(ahead: &AtomicU8, serial: u64) {
+     if !matches!(ahead.compare_exchange(NONE, LISTED, Acquire, Acquire), Err(state) if moving(state)) {
+         return;
+     }
++    let started = std::time::Instant::now();
++    CARD[C_FOUND].fetch_add(1, Relaxed);
++    wait_or_take_for(ahead, serial, 1000);
++    listed_took(started, 0);
++}
++
++/// [`wait_or_take`] of a host copy whose upload ahead was found on its way: waits for it at most `most` ms, then takes
++/// the texture over.
++fn wait_or_take_for(ahead: &AtomicU8, serial: u64, most: u128) {
+     STATS[5].fetch_add(1, Relaxed);
+     // (Engineer D2, `VICTORY_TEX_AHEAD_SPLIT`) Counted when the texture pass's own thread waits here.
+     crate::tex_ahead::sub_count(crate::tex_ahead::O_LISTED_WAIT, 1);
+@@ -260,7 +300,7 @@ fn wait_or_take(ahead: &AtomicU8, serial: u64) {
+     let started = std::time::Instant::now();
+     let mut timed_out = false;
+     while way.iter().any(|(s, _)| *s == serial) {
+-        if started.elapsed().as_millis() >= 1000 {
++        if started.elapsed().as_millis() >= most {
+             timed_out = true;
+             break;
+         }
+@@ -276,7 +316,7 @@ fn wait_or_take(ahead: &AtomicU8, serial: u64) {
+                 }
+                 break;
+             }
+-            Err(LANDING) if started.elapsed().as_millis() < 2000 => {
++            Err(LANDING) if started.elapsed().as_millis() < most + 1000 => {
+                 way = LANDED
+                     .wait_timeout(way, std::time::Duration::from_millis(50))
+                     .unwrap_or_else(|e| e.into_inner())
+@@ -373,6 +413,286 @@ pub(crate) fn copied_into(copy: &HostTexture) {
+ /// (Warped planes) Host copies [`copied_into`] found an upload ahead on its way for.
+ static STATS_COPIED_INTO: AtomicU64 = AtomicU64::new(0);
+ 
++// ---- (Engineer NT1, `VICTORY_TEX_LISTED_CARD`) A list's wait for an upload ahead, on the card ----------------------
++//
++// Without it a list about to upload into a host copy whose upload ahead is on its way waits on its translating thread
++// ([`listed`]) until the copy has run on the copy queue and its completion has marked: up to a second, and the
++// "listed" time of the texture passes (35 s over the route in nt-copy1). With it the thread waits only until the copy
++// is on the copy queue (the worker's detiling done), and the list's submission makes the host's queue wait on the card
++// for the copy queue's fence before any of its lists ([`queue_waits`]): the copy runs before any command of the list,
++// as before. The upload stays the job's, as when the list waited: its completion marks the staging buffer, notes what
++// the host copy holds and shows the slots; the list records no upload. A bake's lists wait as before (a bake records
++// its copies whatever they find).
++
++/// Whether it is on now: `VICTORY_TEX_LISTED_CARD=1`, or its phases with `VICTORY_AB`.
++pub(crate) fn on_card() -> bool {
++    #[cfg(feature = "diagnostics")]
++    {
++        static B: OnceLock<Option<u32>> = OnceLock::new();
++        if let Some(bit) = *B.get_or_init(|| crate::ab::bit("VICTORY_TEX_LISTED_CARD")) {
++            return crate::ab::on(bit);
++        }
++    }
++    card_own()
++}
++
++fn card_own() -> bool {
++    static ON: OnceLock<bool> = OnceLock::new();
++    *ON.get_or_init(|| {
++        let on = std::env::var("VICTORY_TEX_LISTED_CARD").is_ok_and(|v| v.trim() == "1");
++        if on {
++            tracing::warn!(
++                "VICTORY_TEX_LISTED_CARD=1 (engineer NT1): a list whose texture's upload ahead is on its way waits only until it is on the copy queue; its submission waits for it on the card; line 'texture listed' every second"
++            );
++        }
++        on
++    })
++}
++
++/// Whether it may be on in this run (its line is printed).
++fn card_configured() -> bool {
++    static C: OnceLock<bool> = OnceLock::new();
++    *C.get_or_init(|| {
++        #[cfg(feature = "diagnostics")]
++        if crate::ab::bit("VICTORY_TEX_LISTED_CARD").is_some() || crate::ab::bit("VICTORY_TEX_HEAPS_AHEAD").is_some() {
++            return true;
++        }
++        card_own()
++            || std::env::var("VICTORY_TEX_MAP").is_ok_and(|v| v.trim() == "1")
++            || std::env::var("VICTORY_TEX_HEAPS_AHEAD").is_ok_and(|v| v.trim() == "1")
++    })
++}
++
++/// Since the last line: list uploads that found an upload ahead on its way (either way), microseconds their threads
++/// waited in all and the longest; those left to the job with the wait on the card, microseconds of theirs until the
++/// copy was on the copy queue, those that waited as before after all; submissions with such waits, the queue waits
++/// asked of the card, those whose copy had run by the submission, microseconds from the submission until the copy
++/// had run (of those waited for) and the longest; the order check: lists the card finished before the copy they wait
++/// for (must be 0), waits checked to their end; waits whose job was not on the copy queue, queue waits that failed
++/// (both counted bad too).
++static CARD: [AtomicU64; 16] = [const { AtomicU64::new(0) }; 16];
++const C_FOUND: usize = 0;
++const C_LISTED_US: usize = 1;
++const C_LISTED_MAX: usize = 2;
++const C_ON_CARD: usize = 3;
++const C_QUEUED_US: usize = 4;
++const C_FELL_BACK: usize = 5;
++const C_SUBMISSIONS: usize = 6;
++const C_FENCE_WAITS: usize = 7;
++const C_DONE_BEFORE: usize = 8;
++const C_CARD_US: usize = 9;
++const C_CARD_MAX: usize = 10;
++const C_ORDER_BAD: usize = 11;
++const C_CHECKED: usize = 12;
++const C_UNQUEUED: usize = 13;
++const C_WAIT_FAILED: usize = 14;
++/// Since the start: the order check's bad ones (the line's warning).
++const C_BAD_EVER: usize = 15;
++
++/// A list upload's time in [`listed`] or [`listed_on_card`], from `started`; `queued`: of that, until on the copy queue.
++fn listed_took(started: std::time::Instant, queued: u64) {
++    let us = started.elapsed().as_micros() as u64;
++    CARD[C_LISTED_US].fetch_add(us, Relaxed);
++    CARD[C_LISTED_MAX].fetch_max(us, Relaxed);
++    CARD[C_QUEUED_US].fetch_add(queued, Relaxed);
++}
++
++/// The jobs' [`Job::queued`] changed by `f`: the lists waiting for it are woken.
++fn queued(jobs: &[Arc<Job>], f: impl Fn(&Job)) {
++    jobs.iter().for_each(|job| f(job));
++    let _queued = QUEUED.0.lock().unwrap_or_else(|e| e.into_inner());
++    QUEUED.1.notify_all();
++}
++
++static QUEUED: (Mutex<()>, Condvar) = (Mutex::new(()), Condvar::new());
++
++/// Waits until `job` is on the copy queue, or its submission failed, at most `most`: its fence and value if on it.
++fn on_queue(job: &Job, most: std::time::Duration) -> Option<&(CardFence, u64)> {
++    let started = std::time::Instant::now();
++    let mut guard = QUEUED.0.lock().unwrap_or_else(|e| e.into_inner());
++    loop {
++        match job.queued.load(Acquire) {
++            Q_ON => return job.on_queue.get(),
++            Q_NEVER => return None,
++            _ => {}
++        }
++        let left = most.checked_sub(started.elapsed())?;
++        guard = QUEUED.1.wait_timeout(guard, left.min(std::time::Duration::from_millis(50))).unwrap_or_else(|e| e.into_inner()).0;
++    }
++}
++
++/// [`listed`] with the wait on the card: `Some(staging)`, the job's, when the list leaves the upload to the upload
++/// ahead on its way and has noted it ([`crate::host::HostList::wait_ahead`]: its submission waits for the copy on the
++/// card); `None`: [`listed`] was done (nothing on its way, or it waited as before).
++pub(crate) fn listed_on_card(list: &crate::host::HostList, copy: &HostTexture) -> Option<Arc<Staging>> {
++    let ahead = &copy.ahead;
++    if !matches!(ahead.compare_exchange(NONE, LISTED, Acquire, Acquire), Err(state) if moving(state)) {
++        return None;
++    }
++    let started = std::time::Instant::now();
++    CARD[C_FOUND].fetch_add(1, Relaxed);
++    let as_before = |most: u128| {
++        CARD[C_FELL_BACK].fetch_add(1, Relaxed);
++        wait_or_take_for(ahead, copy.serial, most);
++    };
++    // Only an upload that still owns its texture and is on its way: not one a list took over, nor one whose
++    // completion marks now, nor one asked for and not registered yet (those as before).
++    let job = {
++        let way = ON_THEIR_WAY.lock().unwrap_or_else(|e| e.into_inner());
++        if ahead.load(Acquire) == PENDING { way.iter().find(|(s, _)| *s == copy.serial).map(|(_, j)| j.clone()) } else { None }
++    };
++    let Some(job) = job else {
++        as_before(1000);
++        listed_took(started, 0);
++        return None;
++    };
++    // Its detiling is the worker's: until it is on the copy queue, within the second a list waited at most.
++    let most = std::time::Duration::from_millis(1000);
++    let on = on_queue(&job, most).is_some();
++    let queued_us = started.elapsed().as_micros() as u64;
++    // Still the job's (not landed meanwhile, nor taken over by a list whose wait timed out): the list's.
++    if on && ahead.load(Acquire) == PENDING {
++        list.wait_ahead(job.clone());
++        CARD[C_ON_CARD].fetch_add(1, Relaxed);
++        listed_took(started, queued_us);
++        return Some(job.staging.clone());
++    }
++    as_before(most.saturating_sub(started.elapsed()).as_millis());
++    listed_took(started, queued_us);
++    None
++}
++
++/// Waits of host lists on the card being checked ([`order_check`]): the job, the host submission whose lists wait, when
++/// it was sent.
++struct Watched {
++    job: Arc<Job>,
++    number: u64,
++    at: std::time::Instant,
++}
++
++static WATCHED: Mutex<Vec<Watched>> = Mutex::new(Vec::new());
++static WATCHING: AtomicUsize = AtomicUsize::new(0);
++
++/// (Host submission) `queue`, the host's, waits on the card for the copies of `jobs` before the lists of submission
++/// `number` (the host fence's value behind them), which noted them ([`crate::host::HostList::wait_ahead`]). Called
++/// under the submission lock, just before the lists are executed.
++pub(crate) fn queue_waits(queue: &ID3D12CommandQueue, jobs: &[Arc<Job>], number: u64) {
++    CARD[C_SUBMISSIONS].fetch_add(1, Relaxed);
++    // The highest value of each worker's fence (two workers): one wait each.
++    let mut most: Vec<(&ID3D12Fence, u64, &Arc<Job>)> = Vec::with_capacity(2);
++    for job in jobs {
++        let Some((fence, value)) = job.on_queue.get() else {
++            // (Not reached: a list notes only a job on the copy queue.)
++            CARD[C_UNQUEUED].fetch_add(1, Relaxed);
++            CARD[C_ORDER_BAD].fetch_add(1, Relaxed);
++            continue;
++        };
++        match most.iter_mut().find(|(f, _, _)| f.as_raw() == fence.0.as_raw()) {
++            Some(m) if m.1 < *value => *m = (&fence.0, *value, job),
++            Some(_) => {}
++            None => most.push((&fence.0, *value, job)),
++        }
++    }
++    let mut watched = Vec::new();
++    for (fence, value, job) in most {
++        // SAFETY: a plain query of a live fence.
++        if unsafe { fence.GetCompletedValue() } >= value {
++            CARD[C_DONE_BEFORE].fetch_add(1, Relaxed);
++            continue;
++        }
++        // SAFETY: the host's queue and a live fence; the value is signalled on the copy queue already.
++        match unsafe { queue.Wait(fence, value) } {
++            Ok(()) => {
++                CARD[C_FENCE_WAITS].fetch_add(1, Relaxed);
++                watched.push(Watched { job: job.clone(), number, at: std::time::Instant::now() });
++            }
++            Err(e) => {
++                CARD[C_WAIT_FAILED].fetch_add(1, Relaxed);
++                CARD[C_ORDER_BAD].fetch_add(1, Relaxed);
++                tracing::warn!(error = %e, "a host submission's wait for an upload ahead could not be asked of the card");
++            }
++        }
++    }
++    if !watched.is_empty() {
++        let mut all = WATCHED.lock().unwrap_or_else(|e| e.into_inner());
++        all.extend(watched);
++        // (Bounded: a check that never ran leaves the oldest unchecked.)
++        if all.len() > 4096 {
++            let over = all.len() - 4096;
++            all.drain(..over);
++        }
++        WATCHING.store(all.len(), Release);
++    }
++}
++
++/// The order check of the waits on the card: the host fence read first, then each copy's: a submission the card had
++/// finished by the first look whose copy had not run by the second ran before the upload it waits for (counted bad).
++/// A wait ends when its copy has run: the time from its submission until then is noted. At each submission, each
++/// present, and after a submission that is waited for (then exact).
++pub(crate) fn order_check() {
++    if WATCHING.load(Acquire) == 0 {
++        return;
++    }
++    let finished = crate::host::card_finished();
++    if finished == u64::MAX {
++        // (A removed device answers this.)
++        return;
++    }
++    let mut all = WATCHED.lock().unwrap_or_else(|e| e.into_inner());
++    all.retain(|w| {
++        let Some((fence, value)) = w.job.on_queue.get() else { return false };
++        // SAFETY: a plain query of a live fence.
++        let copied = unsafe { fence.0.GetCompletedValue() } >= *value;
++        if !copied && finished >= w.number {
++            CARD[C_ORDER_BAD].fetch_add(1, Relaxed);
++            CARD[C_BAD_EVER].fetch_add(1, Relaxed);
++            return false;
++        }
++        if copied {
++            CARD[C_CHECKED].fetch_add(1, Relaxed);
++            let end = w.job.landed.get().copied().unwrap_or_else(std::time::Instant::now);
++            let us = end.saturating_duration_since(w.at).as_micros() as u64;
++            CARD[C_CARD_US].fetch_add(us, Relaxed);
++            CARD[C_CARD_MAX].fetch_max(us, Relaxed);
++            return false;
++        }
++        true
++    });
++    WATCHING.store(all.len(), Release);
++}
++
++/// The line of the waits, a second's worth (`frames` presented), when it may be on or `VICTORY_TEX_MAP=1`.
++pub(crate) fn card_line(frames: f64) {
++    if !card_configured() || frames <= 0.0 {
++        return;
++    }
++    let take = |i: usize| CARD[i].swap(0, Relaxed);
++    let ms = |us: u64| us as f64 / 1e3;
++    let (found, listed, longest, on, queued, back) =
++        (take(C_FOUND), take(C_LISTED_US), take(C_LISTED_MAX), take(C_ON_CARD), take(C_QUEUED_US), take(C_FELL_BACK));
++    let (subs, waits, before, card, card_most) =
++        (take(C_SUBMISSIONS), take(C_FENCE_WAITS), take(C_DONE_BEFORE), take(C_CARD_US), take(C_CARD_MAX));
++    let (bad, checked, unqueued, failed) = (take(C_ORDER_BAD), take(C_CHECKED), take(C_UNQUEUED), take(C_WAIT_FAILED));
++    #[cfg(feature = "diagnostics")]
++    let bits = crate::ab::bits();
++    #[cfg(not(feature = "diagnostics"))]
++    let bits = 0;
++    tracing::info!(
++        "texture listed (VICTORY_TEX_LISTED_CARD) frames={frames:.0} ab={bits} card={}: found={found} listed_ms={:.2} longest_ms={:.2}; on_card={on} queued_ms={:.2} as_before={back}; submissions={subs} card_waits={waits} done_before={before} card_ms={:.2} card_longest_ms={:.2}; order: bad={bad} checked={checked} unqueued={unqueued} wait_failed={failed}; {}",
++        if on_card() { "on" } else { "off" },
++        ms(listed),
++        ms(longest),
++        ms(queued),
++        ms(card),
++        ms(card_most),
++        crate::pool::heaps_ahead_text(),
++    );
++    let ever = CARD[C_BAD_EVER].load(Relaxed);
++    if bad > 0 {
++        tracing::warn!(bad, ever, "texture listed (VICTORY_TEX_LISTED_CARD): host lists the card finished before the upload ahead they wait for");
++    }
++}
++
+ /// The copy queue and its threads, made on first use.
+ fn workers() -> Option<&'static ID3D12CommandQueue> {
+     /// Free-threaded.
+@@ -452,6 +772,10 @@ impl Worker {
+                     false
+                 }
+             };
++            // (NT1) Those that never reached the copy queue: no list waits for them there.
++            queued(&jobs, |job| {
++                let _ = job.queued.compare_exchange(Q_NOT, Q_NEVER, AcqRel, Acquire);
++            });
+             finish(jobs, ran);
+         }
+     }
+@@ -474,6 +798,12 @@ impl Worker {
+             crate::pool::pages_ready(&self.queue);
+             self.queue.ExecuteCommandLists(&[Some(self.list.cast()?)]);
+             self.queue.Signal(&self.fence, value)?;
++            // (Engineer NT1, `VICTORY_TEX_LISTED_CARD`) On the copy queue: a list may wait for them on the card now.
++            queued(jobs, |job| {
++                if job.on_queue.set((CardFence(self.fence.clone()), value)).is_ok() {
++                    job.queued.store(Q_ON, Release);
++                }
++            });
+             // (Without an event: this waits.)
+             self.fence.SetEventOnCompletion(value, windows::Win32::Foundation::HANDLE::default())?;
+         }
+@@ -511,6 +841,7 @@ impl Job {
+ /// wait for them failed).
+ fn finish(jobs: Vec<Arc<Job>>, ran: bool) {
+     for job in &jobs {
++        let _ = job.landed.set(std::time::Instant::now());
+         // (U6) Only a completion that still owns its texture marks it: not one a list took over (whose marks may
+         // stand for newer bytes than this copy brought), and not one whose copy did not run.
+         land(&job.copy.ahead, ran, || {
+@@ -894,6 +1225,174 @@ mod tests {
+         crate::pool::fresh(&copy.texture).then_some((texture, copy))
+     }
+ 
++    /// (NT1) Level 0 of a 128x128 BC7 texture copied out by `list` (recorded, not closed): the read-back buffer.
++    fn read_level0(list: &crate::host::HostList, texture: &ID3D12Resource) -> ID3D12Resource {
++        let host = crate::host::host().unwrap();
++        let (pitch, rows) = (512usize, 32usize);
++        let back = host.read_back_buffer((pitch * rows) as u64).unwrap();
++        let footprint = D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
++            Offset: 0,
++            Footprint: D3D12_SUBRESOURCE_FOOTPRINT {
++                Format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT(98),
++                Width: 128,
++                Height: 128,
++                Depth: 1,
++                RowPitch: pitch as u32,
++            },
++        };
++        let to = D3D12_TEXTURE_COPY_LOCATION {
++            // SAFETY: a borrowed pointer the location never releases.
++            pResource: unsafe { std::mem::transmute_copy(&back) },
++            Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
++            Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: footprint },
++        };
++        let from = D3D12_TEXTURE_COPY_LOCATION {
++            // SAFETY: as above.
++            pResource: unsafe { std::mem::transmute_copy(texture) },
++            Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
++            Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
++        };
++        // SAFETY: an open list, live resources.
++        unsafe { list.list.CopyTextureRegion(&to, 0, 0, 0, &from, None) };
++        back
++    }
++
++    /// (NT1) Whether every byte of `back` (level 0 read back) is `byte`.
++    fn all(back: &ID3D12Resource, byte: u8) -> bool {
++        // SAFETY: a read-back buffer of 16 KiB the card has written; the mapping spans it.
++        unsafe {
++            let mut data = std::ptr::null_mut();
++            back.Map(0, None, Some(&mut data)).unwrap();
++            let all = std::slice::from_raw_parts(data.cast::<u8>(), 512 * 32).iter().all(|&b| b == byte);
++            back.Unmap(0, None);
++            all
++        }
++    }
++
++    /// (NT1, `VICTORY_TEX_LISTED_CARD`) With a device: a list finds a texture's upload ahead not yet on the copy
++    /// queue, waits only until it is, leaves the upload to it and notes it. The copy queue is held shut on the card
++    /// (a fence of the test's, opened 300 ms later from another thread), so the copy has not run when the list, which
++    /// reads the texture, is submitted: its submission makes the host's queue wait for it on the card, and the list
++    /// reads the job's bytes. The completion marks; the order check finds nothing wrong.
++    #[test]
++    fn a_list_waits_for_an_upload_ahead_on_the_card() {
++        let _alone = alone();
++        let Some((texture, copy)) = placed(0x6d) else { return };
++        let host = crate::host::host().unwrap();
++        let queue = workers().unwrap().clone();
++        // SAFETY: plain object creation; the copy queue waits on the card until the gate opens.
++        let gate: ID3D12Fence = unsafe { host.device.CreateFence(0, D3D12_FENCE_FLAG_NONE) }.unwrap();
++        unsafe { queue.Wait(&gate, 1) }.unwrap();
++        let Some(Taken::New(job)) = claim(texture, 0, u64::MAX) else { panic!("not taken") };
++        let (bad, waits) = (CARD[C_BAD_EVER].load(Relaxed), CARD[C_FENCE_WAITS].load(Relaxed));
++        let list = host.new_list().unwrap();
++        list.close();
++        list.reset();
++        let sending = {
++            let job = job.clone();
++            std::thread::spawn(move || {
++                std::thread::sleep(Duration::from_millis(100));
++                send(&job);
++            })
++        };
++        let started = Instant::now();
++        let staging = listed_on_card(&list, &copy).expect("left to the upload ahead");
++        assert!(started.elapsed() >= Duration::from_millis(80), "until it was on the copy queue");
++        assert!(Arc::ptr_eq(&staging, &job.staging));
++        assert_eq!((job.queued.load(Acquire), copy.ahead.load(Relaxed)), (Q_ON, PENDING));
++        assert_eq!(list.ahead_waits(), 1);
++        sending.join().unwrap();
++        let opening = {
++            let gate = CardFence(gate.clone());
++            std::thread::spawn(move || {
++                std::thread::sleep(Duration::from_millis(300));
++                // SAFETY: a fence of ours.
++                unsafe { gate.0.Signal(1) }.unwrap();
++            })
++        };
++        let back = read_level0(&list, &copy.texture);
++        list.close();
++        let sent = Instant::now();
++        host.execute(&[&list]);
++        assert!(sent.elapsed() >= Duration::from_millis(200), "the host's queue waited for the copy");
++        opening.join().unwrap();
++        assert!(all(&back, 0x6d), "the list read the upload's bytes");
++        assert_eq!(CARD[C_FENCE_WAITS].load(Relaxed), waits + 1);
++        assert_eq!(CARD[C_BAD_EVER].load(Relaxed), bad);
++        drain();
++        assert_eq!(copy.ahead.load(Relaxed), DONE);
++        assert!(job.staging.uploaded.load(Relaxed) && !job.staging.dirty.load(Relaxed), "the completion's marks");
++    }
++
++    /// (NT1) A host copy with nothing on its way: the list uploads as before, and notes nothing.
++    #[test]
++    fn a_list_with_nothing_on_its_way_uploads_as_before() {
++        let _alone = alone();
++        let Some((_, copy)) = placed(0x21) else { return };
++        let host = crate::host::host().unwrap();
++        let list = host.new_list().unwrap();
++        list.close();
++        list.reset();
++        let started = Instant::now();
++        assert!(listed_on_card(&list, &copy).is_none());
++        assert!(started.elapsed() < Duration::from_millis(500));
++        assert_eq!(copy.ahead.load(Relaxed), LISTED);
++        assert_eq!(list.ahead_waits(), 0);
++        list.close();
++    }
++
++    /// (NT1) An upload ahead whose submission failed (never on the copy queue): the list waits as before, until its
++    /// completion leaves the texture to the lists, notes nothing and uploads it.
++    #[test]
++    fn a_list_waits_as_before_for_an_upload_that_never_reached_the_queue() {
++        let _alone = alone();
++        let Some((texture, copy)) = placed(0x4e) else { return };
++        let host = crate::host::host().unwrap();
++        let Some(Taken::New(job)) = claim(texture, 0, u64::MAX) else { panic!("not taken") };
++        queued(std::slice::from_ref(&job), |job| job.queued.store(Q_NEVER, Release));
++        let list = host.new_list().unwrap();
++        list.close();
++        list.reset();
++        let finishing = {
++            let job = job.clone();
++            std::thread::spawn(move || {
++                std::thread::sleep(Duration::from_millis(100));
++                finish(vec![job], false);
++            })
++        };
++        let started = Instant::now();
++        assert!(listed_on_card(&list, &copy).is_none());
++        let waited = started.elapsed();
++        finishing.join().unwrap();
++        assert!(waited >= Duration::from_millis(80) && waited < Duration::from_millis(900), "{waited:?}");
++        assert_eq!(copy.ahead.load(Relaxed), LISTED);
++        assert_eq!(list.ahead_waits(), 0);
++        list.close();
++    }
++
++    /// (NT1) The order check counts a submission the card finished before the copy it waits for: here one whose
++    /// copy's value is never signalled (submission 0, finished from the start).
++    #[test]
++    fn the_order_check_counts_a_list_that_ran_before_its_upload() {
++        let _alone = alone();
++        let Some((texture, _copy)) = placed(0x93) else { return };
++        let host = crate::host::host().unwrap();
++        let Some(Taken::New(job)) = claim(texture, 0, u64::MAX) else { panic!("not taken") };
++        // SAFETY: plain object creation.
++        let never: ID3D12Fence = unsafe { host.device.CreateFence(0, D3D12_FENCE_FLAG_NONE) }.unwrap();
++        assert!(job.on_queue.set((CardFence(never), 5)).is_ok());
++        let bad = CARD[C_BAD_EVER].load(Relaxed);
++        {
++            let mut all = WATCHED.lock().unwrap_or_else(|e| e.into_inner());
++            all.push(Watched { job: job.clone(), number: 0, at: Instant::now() });
++            WATCHING.store(all.len(), Release);
++        }
++        order_check();
++        assert_eq!(CARD[C_BAD_EVER].load(Relaxed), bad + 1);
++        assert!(!WATCHED.lock().unwrap_or_else(|e| e.into_inner()).iter().any(|w| Arc::ptr_eq(&w.job, &job)));
++        finish(vec![job], false);
++    }
++
+     /// With a device: a list's wait for an upload ahead times out (the job is
+     /// held back here), the list takes the texture over and marks it due again;
+     /// then the old upload runs on the copy queue and its completion arrives.

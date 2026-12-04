@@ -1,0 +1,3 @@
+$env:NO_COLOR = '1'
+$set = [IO.File]::ReadAllText('E:\crash\victory-scarlett-5080-runs\fault-sites\tools\k5\alias2b-set.txt').Trim()
+powershell -File E:\crash\victory-scarlett-5080-runs\fault-sites\tools\run.ps1 pl-alias-2 420 "$set" -Build planes-14 -Saves bench-saves -ConsoleProfile series-s -Who "WARPED PLANES alias wait, byte-changing writers both ways + the 25 MiB skinning output - PICTURE FIXES - engineer K5 (K4's run, requeued)" *> E:\crash\victory-scarlett-5080-runs\fault-sites\tools\k5\pl-alias-2.queue.log

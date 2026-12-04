@@ -1,0 +1,94 @@
+diff --git a/crates/victory-gpu/src/descriptor/host.rs b/crates/victory-gpu/src/descriptor/host.rs
+index b86ba10..87af81f 100644
+--- a/crates/victory-gpu/src/descriptor/host.rs
++++ b/crates/victory-gpu/src/descriptor/host.rs
+@@ -1496,6 +1496,25 @@ fn view_stride_and_kind(view: &View) -> (Option<u32>, u32) {
+     (Some(bytes), kind)
+ }
+ 
++/// (Engineer TN1, 2026-12-04, default off) `VICTORY_STRIDES_ON_CARD=1`: the
++/// tables of element strides by view heap slot
++/// ([`victory_shader::emit::SLOT_STRIDES`], 8 MiB a view heap, read by the
++/// shaders that pick buffers from the heap by an index they compute) are made
++/// in the card's memory the CPU maps (`D3D12_HEAP_TYPE_GPU_UPLOAD`, a
++/// resizable BAR: `Host::mapped_card_buffer`) instead of an upload buffer in
++/// the PC's memory, so those reads do not cross the bus. The CPU only writes
++/// the table ([`HostHeap::write_stride`]). No translator change: no shader or
++/// pipeline is made again.
++fn strides_on_card() -> bool {
++    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
++    *ON.get_or_init(|| strides_on_card_from(std::env::var("VICTORY_STRIDES_ON_CARD").ok().as_deref()))
++}
++
++/// [`strides_on_card`] from the variable's value: only `1` turns it on.
++fn strides_on_card_from(value: Option<&str>) -> bool {
++    value.is_some_and(|v| v.trim() == "1")
++}
++
+ /// Packed [`victory_shader::emit::SLOT_STRIDES`] word for `view`.
+ fn view_stride_word(view: &View) -> u32 {
+     let (stride, kind) = view_stride_and_kind(view);
+@@ -1924,13 +1943,32 @@ impl HostHeap {
+         let strides = (!sampler)
+             .then(|| {
+                 let bytes = u64::from(victory_shader::emit::SLOT_STRIDES_COUNT) * 4;
+-                let (buffer, data) = host.upload_buffer(bytes)?;
++                // (Engineer TN1, `VICTORY_STRIDES_ON_CARD=1`) In the card's memory the CPU maps, where the
++                // system offers it; else, and by default, an upload buffer in the PC's memory as before.
++                let on_card = strides_on_card() && host.mapped_card_memory();
++                let made = if on_card { host.mapped_card_buffer(bytes, false) } else { None };
++                let on_card = made.is_some();
++                let (buffer, data) = match made {
++                    Some(made) => made,
++                    None => host.upload_buffer(bytes)?,
++                };
++                if strides_on_card() {
++                    static SAID: std::sync::Once = std::sync::Once::new();
++                    SAID.call_once(|| {
++                        tracing::warn!(
++                            on_card,
++                            "ENGINEER TN1 SWITCH ON: VICTORY_STRIDES_ON_CARD: the element stride tables in card memory the CPU maps (false: not offered, an upload buffer as before)"
++                        );
++                    });
++                }
+                 // SAFETY: the buffer's whole mapping; a live buffer.
+                 let gpu = unsafe {
+                     std::ptr::write_bytes(data, 0, bytes as usize);
+                     buffer.GetGPUVirtualAddress()
+                 };
+-                crate::host::name(&buffer, || "element strides by view heap slot".to_owned());
++                crate::host::name(&buffer, || {
++                    if on_card { "element strides by view heap slot (card memory)" } else { "element strides by view heap slot" }.to_owned()
++                });
+                 Some((buffer, gpu, data as usize))
+             })
+             .flatten();
+@@ -3194,7 +3232,9 @@ impl HostHeap {
+     }
+ 
+     /// Writes `word` (stride | format kind) for view-heap slot `index` into
+-    /// the host's [`victory_shader::emit::SLOT_STRIDES`] table.
++    /// the host's [`victory_shader::emit::SLOT_STRIDES`] table (only written,
++    /// never read: with `VICTORY_STRIDES_ON_CARD=1` it may lie in card memory,
++    /// where a CPU read crosses the bus).
+     #[inline]
+     fn write_stride(&self, index: u32, word: u32) {
+         if let Some((_, _, data)) = &self.strides
+@@ -5580,6 +5620,17 @@ fn null_view(at: D3D12_CPU_DESCRIPTOR_HANDLE) {
+ mod tests {
+     use super::*;
+ 
++    /// (Engineer TN1) `VICTORY_STRIDES_ON_CARD`: off unless it is `1`.
++    #[test]
++    fn strides_on_card_only_with_one() {
++        assert!(!strides_on_card_from(None));
++        assert!(!strides_on_card_from(Some("")));
++        assert!(!strides_on_card_from(Some("0")));
++        assert!(!strides_on_card_from(Some("2")));
++        assert!(strides_on_card_from(Some("1")));
++        assert!(strides_on_card_from(Some(" 1 ")));
++    }
++
+     /// (Fox T, `VICTORY_QUEUE_MARKS`, port of foxhound 2ad55e6/2de963d) The
+     /// queue's marks say which slots it holds, by the write of each entry; the
+     /// slots due taken with the census and ordered after are the same.

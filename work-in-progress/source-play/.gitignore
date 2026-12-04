@@ -1,0 +1,16 @@
+# build output
+target/
+
+# pre-git round backups (kept on disk, not in history)
+*.bak-*
+
+# never commit game files, dumps, saves, captures or analysis databases
+*.exe
+*.dll
+*.pdb
+*.xvd
+*.dmp
+*.gpr
+*.rep/
+bench-*/
+captures-*/

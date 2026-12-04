@@ -1,0 +1,675 @@
+diff --git a/crates/victory-gpu/src/texback.rs b/crates/victory-gpu/src/texback.rs
+index 4cdd9b8..a04f50b 100644
+--- a/crates/victory-gpu/src/texback.rs
++++ b/crates/victory-gpu/src/texback.rs
+@@ -110,11 +110,54 @@ pub(crate) struct Target {
+     ticket: Arc<Ticket>,
+ }
+ 
++/// (NM1) `VICTORY_TEXBACK_RANGED=1` (default off; A/B-able by name in diagnostics builds): a texture readback's two
++/// holds of the mapping lock (making its ticket, landing its texels) take the texture's own title allocation
++/// `[at, end)` instead of the whole address space, so they wait only for a change of THAT memory, not for every
++/// change of mapping anywhere (the title's streaming makes ~13,000 a second in the city's slow stretch, and a
++/// whole-address reader waited up to 69 ms behind them on the relay thread, which lands the read-backs before it
++/// tells the title and before the landings the submitting thread waits for). What the hold guards is unchanged: no
++/// change of the allocation's mapping between the ticket's start and the write-back; a change of it before the
++/// landing's hold invalidated the ticket (`title_memory_unmapping` / `title_memory_remapped` call [`remapped`] inside
++/// the change, whose writer ranges cover every address it touches), so the landing skips. Takes effect only with
++/// `VICTORY_MAP_LOCK_FINE=1` (without it every hold of the lock is whole).
++pub(crate) fn ranged() -> bool {
++    #[cfg(feature = "diagnostics")]
++    if let Some(on) = crate::ab::pick("VICTORY_TEXBACK_RANGED") {
++        return on;
++    }
++    static ON: OnceLock<bool> = OnceLock::new();
++    *ON.get_or_init(|| {
++        let on = crate::switch::on("VICTORY_TEXBACK_RANGED");
++        if on {
++            tracing::info!("texture readbacks hold the mapping lock over their own allocation (VICTORY_TEXBACK_RANGED=1, NM1)");
++        }
++        on
++    })
++}
++
++/// The range a readback's holds of the mapping lock cover with [`ranged`]: its ticket's allocation.
++fn held_range(ticket: &Ticket) -> (usize, usize) {
++    (ticket.at, ticket.end - ticket.at)
++}
++
+ impl Target {
+     pub(crate) fn new(resource: This) -> Option<Self> {
+         // Keep the host copy independently of the title's resource lifetime.
+         let copy = crate::resource::host_copy(resource)?;
++        let ranged = ranged();
++        let waited = std::time::Instant::now();
++        if ranged {
++            // (NM1) The layout and the allocation come from the resource object (ours, never remapped); the ticket
++            // starts under a hold of the allocation alone: a change of it after this invalidates the ticket.
++            let (layout, at, size) = crate::resource::title_texture(resource)?;
++            let end = at.checked_add(size).filter(|&end| at != 0 && end > at)?;
++            let _mapping = crate::watch::title_memory_reading_in(at, size);
++            made_waited(waited.elapsed().as_nanos() as u64, true);
++            let ticket = track(resource as usize, at, end);
++            return Some(Self { copy, layout, ticket });
++        }
+         let _mapping = crate::watch::title_memory_reading();
++        made_waited(waited.elapsed().as_nanos() as u64, false);
+         let (layout, at, size) = crate::resource::title_texture(resource)?;
+         let end = at.checked_add(size).filter(|&end| at != 0 && end > at)?;
+         let ticket = track(resource as usize, at, end);
+@@ -282,8 +325,25 @@ fn map(back: &Back) -> Option<*const u8> {
+ /// counted, and its per-frame sums since the line.
+ static LAND_WAIT: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+ static LAND_FRAMES: Mutex<(u64, u64, Vec<u64>)> = Mutex::new((0, 0, Vec::new()));
++/// (NM1) By `VICTORY_TEXBACK_RANGED` arm [off, on]: the landings' waits (ns, count, longest ns) and the making of
++/// targets' waits (ns, count, longest ns), on the submitting thread and on others: [arm][landing 0 / making 1][submitting
++/// 0 / other 1][ns, count, longest].
++static ARM_WAIT: [[[[AtomicU64; 3]; 2]; 2]; 2] = [const { [const { [const { [const { AtomicU64::new(0) }; 3] }; 2] }; 2] }; 2];
++
++fn arm_waited(arm: bool, what: usize, ns: u64) {
++    let e = &ARM_WAIT[usize::from(arm)][what][usize::from(!crate::refclass::on_submit_thread())];
++    e[0].fetch_add(ns, Ordering::Relaxed);
++    e[1].fetch_add(1, Ordering::Relaxed);
++    e[2].fetch_max(ns, Ordering::Relaxed);
++}
++
++/// (NM1) A target's making waited `ns` for the mapping lock (`ranged`: its allocation alone).
++fn made_waited(ns: u64, ranged: bool) {
++    arm_waited(ranged, 1, ns);
++}
+ 
+-fn land_waited(ns: u64) {
++fn land_waited(ns: u64, ranged: bool) {
++    arm_waited(ranged, 0, ns);
+     let submit = crate::refclass::on_submit_thread();
+     let i = if submit { 0 } else { 2 };
+     LAND_WAIT[i].fetch_add(ns, Ordering::Relaxed);
+@@ -302,8 +362,35 @@ fn land_waited(ns: u64) {
+     }
+ }
+ 
++/// (NM1) Every meter period: the readbacks' waits for the mapping lock by `VICTORY_TEXBACK_RANGED` arm (summed, not
++/// per frame: the frames of each arm are counted from the A/B phases).
++fn arm_wait_line() {
++    let v: Vec<u64> = ARM_WAIT.iter().flatten().flatten().flatten().map(|x| x.swap(0, Ordering::Relaxed)).collect();
++    if v.chunks(3).all(|c| c[1] == 0) {
++        return;
++    }
++    let part = |arm: usize, what: usize, who: usize| {
++        let i = ((arm * 2 + what) * 2 + who) * 3;
++        format!("{:.1} ms in {} (longest {:.1})", v[i] as f64 / 1e6, v[i + 1], v[i + 2] as f64 / 1e6)
++    };
++    tracing::info!(
++        "texture readbacks' waits for the mapping lock by arm (VICTORY_TEXBACK_RANGED, NM1), last period, summed: \
++         ranged 0: landing: submitting thread {}, other threads {}; making targets: submitting thread {}, other threads {}; \
++         ranged 1: landing: submitting thread {}, other threads {}; making targets: submitting thread {}, other threads {}",
++        part(0, 0, 0),
++        part(0, 0, 1),
++        part(0, 1, 0),
++        part(0, 1, 1),
++        part(1, 0, 0),
++        part(1, 0, 1),
++        part(1, 1, 0),
++        part(1, 1, 1)
++    );
++}
++
+ /// Every meter period: the landings' waits for the mapping lock.
+ fn land_wait_line(frames: f64) {
++    arm_wait_line();
+     let w: Vec<u64> = LAND_WAIT.iter().map(|x| x.swap(0, Ordering::Relaxed)).collect();
+     if w[1] + w[3] == 0 {
+         return;
+@@ -356,8 +443,15 @@ pub(crate) fn land(back: &Back) {
+     static STALE: AtomicU64 = AtomicU64::new(0);
+     // (Engineer T, for the coordinator: megafork item 3) The wait for every remap anywhere, timed.
+     let waited = std::time::Instant::now();
+-    let _mapping = crate::watch::title_memory_reading();
+-    land_waited(waited.elapsed().as_nanos() as u64);
++    // (NM1, `VICTORY_TEXBACK_RANGED`) Or for a change of this allocation alone.
++    let ranged = ranged();
++    let _mapping = if ranged {
++        let (at, len) = held_range(&back.ticket);
++        crate::watch::title_memory_reading_in(at, len)
++    } else {
++        crate::watch::title_memory_reading()
++    };
++    land_waited(waited.elapsed().as_nanos() as u64, ranged);
+     let _ticket_guard = TICKETS.lock().unwrap_or_else(|e| e.into_inner());
+     if !back.ticket.valid.load(Ordering::Acquire) {
+         let skipped = STALE.fetch_add(1, Ordering::Relaxed) + 1;
+@@ -493,3 +587,68 @@ mod tests {
+         assert!(track(94, 0x2000, 0x3000).valid.load(Ordering::Acquire));
+     }
+ }
++
++/// (NM1) The ticket rule under `VICTORY_TEXBACK_RANGED`: a readback's ticket, made and landed under holds of its own
++/// allocation ([`held_range`]) on the fine mapping lock, is invalidated by every change of that allocation made after
++/// it was tracked and by no change elsewhere; and no change of the allocation runs while the landing holds it. A change
++/// does what `title_memory_unmapping` / `title_memory_remapped` do inside it: [`remapped`] of what it touches.
++#[cfg(test)]
++mod nmlock {
++    use super::*;
++    use crate::watch::fine::{read, write};
++    use std::sync::mpsc;
++    use std::time::Duration;
++
++    /// A change of mapping of `[at, at + len)`, as the runtime makes one: under the writer's turn, the notes inside.
++    fn change(at: usize, len: usize) {
++        let _w = write(&[(at, at + len)]);
++        remapped(at, len);
++    }
++
++    #[test]
++    fn nmlock_ticket_rule_with_ranged_holds() {
++        let _one = crate::watch::nmlock_tests_one();
++        const AT: usize = 0x7b_0000_0000;
++        const LEN: usize = 0x4_0000;
++        // A change of the allocation BEFORE the ticket is made leaves it valid: the draw that writes the texture is
++        // recorded over the new mapping, and its texels belong there.
++        change(AT, 0x1000);
++        let ticket = {
++            let (at, len) = (AT, LEN);
++            let _hold = read(at, at + len);
++            track(901, at, at + len)
++        };
++        assert!(ticket.valid.load(Ordering::Acquire), "a change before the ticket was made invalidated it");
++        assert_eq!(held_range(&ticket), (AT, LEN));
++        // The landing holds its allocation: a change elsewhere runs at once and leaves the ticket valid ...
++        let (at, len) = held_range(&ticket);
++        let hold = read(at, at + len);
++        let (done, done_rx) = mpsc::channel();
++        let elsewhere = std::thread::spawn(move || {
++            change(AT + 2 * LEN, 0x1000);
++            done.send(()).unwrap();
++        });
++        assert!(done_rx.recv_timeout(Duration::from_millis(2000)).is_ok(), "a change elsewhere waited for the landing");
++        elsewhere.join().unwrap();
++        assert!(ticket.valid.load(Ordering::Acquire), "a change elsewhere invalidated the ticket");
++        // ... a change of the allocation does not begin while the landing holds it ...
++        let (done, done_rx) = mpsc::channel();
++        let over = std::thread::spawn(move || {
++            change(AT + 0x2000, 0x1000);
++            done.send(()).unwrap();
++        });
++        assert!(done_rx.recv_timeout(Duration::from_millis(150)).is_err(), "a change of the allocation ran under the landing");
++        assert!(ticket.valid.load(Ordering::Acquire), "the ticket went invalid under the landing's hold");
++        // ... and runs when it lets go, invalidating the ticket: the next landing skips.
++        drop(hold);
++        assert!(done_rx.recv_timeout(Duration::from_millis(2000)).is_ok());
++        over.join().unwrap();
++        assert!(!ticket.valid.load(Ordering::Acquire), "a change of the allocation left the ticket valid");
++        // A ticket made after that change is valid again.
++        let again = {
++            let _hold = read(AT, AT + LEN);
++            track(902, AT, AT + LEN)
++        };
++        assert!(again.valid.load(Ordering::Acquire));
++    }
++}
+diff --git a/crates/victory-gpu/src/watch.rs b/crates/victory-gpu/src/watch.rs
+index e945975..3c966d1 100644
+--- a/crates/victory-gpu/src/watch.rs
++++ b/crates/victory-gpu/src/watch.rs
+@@ -3912,6 +3912,7 @@ pub(crate) fn lost(what: &'static str, at: usize, len: usize) {
+ /// memory: until what it returns is dropped, no read of title memory in
+ /// place is under way and none begins ([`title_memory_reading`]). Taken
+ /// around the whole change, the unmapping and the mapping again.
++#[track_caller]
+ pub fn title_memory_remapping() -> Remapping {
+     let met = MET.load(std::sync::atomic::Ordering::Relaxed);
+     if met != 0 {
+@@ -3930,6 +3931,9 @@ pub fn title_memory_remapping() -> Remapping {
+ /// [`title_memory_remapping`]. Every address whose mapping the change takes
+ /// away or makes, even for a moment (the rest of a view unmapped and mapped
+ /// again), must be in `ranges`.
++///
++/// (NM1) `#[track_caller]` down to [`fine::write`]: with `VICTORY_MAP_LOCK_SITES=1` the writer is counted by its caller.
++#[track_caller]
+ pub fn title_memory_remapping_in(ranges: &[(usize, usize)]) -> Remapping {
+     // (R2, `VICTORY_BACK_ON_MAP`) Candidates whose memory the change touches land what the card wrote first.
+     crate::host::backonmap::remapping(ranges);
+@@ -3970,12 +3974,15 @@ enum Changing {
+ /// the runtime changes no mapping, so memory found mapped stays mapped.
+ /// Not to be taken twice by one thread, nor held across anything that
+ /// maps title memory.
++#[track_caller]
+ pub fn title_memory_reading() -> Reading {
+     title_memory_reading_in(0, usize::MAX)
+ }
+ 
+ /// [`title_memory_reading`] of `[at, at + len)` alone: with
+ /// `VICTORY_MAP_LOCK_FINE=1` only a change of that memory is waited for.
++/// (NM1) `#[track_caller]` down to [`fine::read`]: with `VICTORY_MAP_LOCK_SITES=1` a wait is counted by its caller.
++#[track_caller]
+ pub fn title_memory_reading_in(at: usize, len: usize) -> Reading {
+     if fine::on() {
+         return Reading(Read::Fine(fine::read(at, at.saturating_add(len))));
+@@ -4034,6 +4041,7 @@ pub fn title_memory_reading_now_in(at: usize, len: usize) -> Option<Reading> {
+ /// notes ([`CHANGING`]) are as before. Unranged readers and writers take the
+ /// whole address space, so they exclude exactly as the lock did.
+ pub(crate) mod fine {
++    use std::panic::Location;
+     use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+     use std::sync::{Condvar, Mutex, MutexGuard};
+ 
+@@ -4048,9 +4056,213 @@ pub(crate) mod fine {
+         /// Readers in place now: their range, and a ticket to find them by.
+         readers: Vec<(usize, usize, u64)>,
+         next: u64,
++        /// (NM1, `VICTORY_MAP_LOCK_SITES=1`) The announced writer: its caller, its first range, how many ranges, their
++        /// bytes, and when it was announced.
++        note: Option<WNote>,
++    }
++
++    #[derive(Clone, Copy)]
++    struct WNote {
++        site: &'static Location<'static>,
++        first: (usize, usize),
++        n: usize,
++        bytes: usize,
++        since: std::time::Instant,
++    }
++
++    static STATE: Mutex<State> = Mutex::new(State { writer: None, readers: Vec::new(), next: 1, note: None });
++
++    /// (NM1) `VICTORY_MAP_LOCK_SITES=1` (default off; with `VICTORY_MAP_LOCK_FINE=1`): the readers that waited, by
++    /// caller, thread and `VICTORY_TEXBACK_RANGED` arm; the waits over a millisecond with the writer they met; the
++    /// writers by caller (changes, their wait for readers, how long they held, the bytes they announced). Cost when on:
++    /// two clock reads and one small map update under its own mutex per change of mapping (~13,000 a second in the
++    /// city's slow stretch: ~5 ms of title-thread time a second), one map update per reader that waited; off: one
++    /// switch read per reader and writer.
++    pub(crate) fn sites() -> bool {
++        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
++        *ON.get_or_init(|| {
++            let on = crate::switch::on("VICTORY_MAP_LOCK_SITES");
++            if on {
++                tracing::info!("mapping lock by site (VICTORY_MAP_LOCK_SITES=1, NM1): on");
++            }
++            on
++        })
++    }
++
++    type Site = (&'static str, u32);
++
++    fn site_of(l: &'static Location<'static>) -> Site {
++        let f = l.file();
++        (f.rsplit(['/', '\\']).next().unwrap_or(f), l.line())
++    }
++
++    /// The waiting reader's thread, for the counts: the submitting thread, or the thread's name less its number.
++    fn thread_class() -> String {
++        if crate::refclass::on_submit_thread() {
++            return "submit".into();
++        }
++        match std::thread::current().name() {
++            Some(n) => n.trim_end_matches(|c: char| c.is_ascii_digit() || c == '-' || c == '_' || c == ' ').to_owned(),
++            None => "unnamed".into(),
++        }
++    }
++
++    /// A long wait (over a millisecond): reader site, range, thread, arm, µs; the writer it met (site, first range,
++    /// ranges, bytes, how long announced before), changes that went by meanwhile, guest frame, newest submission.
++    struct Long {
++        reader: Site,
++        range: (usize, usize),
++        class: String,
++        arm: bool,
++        us: u64,
++        writer: Option<(Site, (usize, usize), usize, usize, u64)>,
++        went_by: u64,
++        frame: u64,
++        submission: u64,
++    }
++
++    #[derive(Default)]
++    struct Sites {
++        /// (reader site, thread, arm) -> waits, µs, longest µs, waits over 1 ms.
++        readers: std::collections::HashMap<(Site, String, bool), [u64; 4]>,
++        /// The longest waits since the line (at most 8).
++        long: Vec<Long>,
++        /// writer site -> changes, µs waiting for readers, longest such, µs held, longest held, bytes announced.
++        writers: std::collections::HashMap<Site, [u64; 6]>,
++    }
++
++    static SITES: Mutex<Option<Sites>> = Mutex::new(None);
++
++    fn with_sites(f: impl FnOnce(&mut Sites)) {
++        let mut g = SITES.lock().unwrap_or_else(|e| e.into_inner());
++        f(g.get_or_insert_with(Sites::default));
++    }
++
++    fn reader_waited(
++        site: &'static Location<'static>,
++        from: usize,
++        to: usize,
++        us: u64,
++        met: Option<WNote>,
++        since_changes: u64,
++    ) {
++        let arm = crate::texback::ranged();
++        let class = thread_class();
++        let long = (us >= 1000).then(|| Long {
++            reader: site_of(site),
++            range: (from, to),
++            class: class.clone(),
++            arm,
++            us,
++            writer: met.map(|w| {
++                let before = w.since.elapsed().as_micros() as u64;
++                (site_of(w.site), w.first, w.n, w.bytes, before.saturating_sub(us))
++            }),
++            went_by: (super::changes().saturating_sub(since_changes)) / 2,
++            frame: crate::frame::current(),
++            submission: crate::host::submissions().0,
++        });
++        with_sites(|s| {
++            let e = s.readers.entry((site_of(site), class, arm)).or_default();
++            e[0] += 1;
++            e[1] += us;
++            e[2] = e[2].max(us);
++            e[3] += u64::from(us >= 1000);
++            if let Some(long) = long {
++                s.long.push(long);
++                s.long.sort_unstable_by(|a, b| b.us.cmp(&a.us));
++                s.long.truncate(8);
++            }
++        });
++    }
++
++    fn bytes_text(b: usize) -> String {
++        if b >= usize::MAX / 2 { "all".into() } else { format!("{:.2} MiB", b as f64 / 1048576.0) }
+     }
+ 
+-    static STATE: Mutex<State> = Mutex::new(State { writer: None, readers: Vec::new(), next: 1 });
++    /// The by-site line, every five seconds with [`line`].
++    fn sites_line() {
++        let Some(s) = SITES.lock().unwrap_or_else(|e| e.into_inner()).take() else {
++            return;
++        };
++        let mut readers: Vec<_> = s.readers.into_iter().collect();
++        readers.sort_unstable_by(|a, b| b.1[1].cmp(&a.1[1]));
++        let r: Vec<String> = readers
++            .iter()
++            .map(|((site, class, arm), v)| {
++                format!(
++                    "{}:{} {} ranged {}: {} waits {:.1} ms (longest {:.1}, over 1 ms {})",
++                    site.0,
++                    site.1,
++                    class,
++                    u8::from(*arm),
++                    v[0],
++                    v[1] as f64 / 1e3,
++                    v[2] as f64 / 1e3,
++                    v[3]
++                )
++            })
++            .collect();
++        let l: Vec<String> = s
++            .long
++            .iter()
++            .map(|w| {
++                let writer = match w.writer {
++                    Some((site, first, n, bytes, before)) => format!(
++                        "behind {}:{} ({} ranges, first {:#x}-{:#x}, {} announced, {:.1} ms before the wait)",
++                        site.0,
++                        site.1,
++                        n,
++                        first.0,
++                        first.1,
++                        bytes_text(bytes),
++                        before as f64 / 1e3
++                    ),
++                    None => "behind no noted writer".into(),
++                };
++                format!(
++                    "{:.1} ms {}:{} [{:#x}-{:#x}{}] on {} ranged {} {}; {} changes went by; frame {}, submission {}",
++                    w.us as f64 / 1e3,
++                    w.reader.0,
++                    w.reader.1,
++                    w.range.0,
++                    w.range.1.min(0xffff_ffff_ffff),
++                    if w.range.1 == usize::MAX { " = all" } else { "" },
++                    w.class,
++                    u8::from(w.arm),
++                    writer,
++                    w.went_by,
++                    w.frame,
++                    w.submission
++                )
++            })
++            .collect();
++        let mut writers: Vec<_> = s.writers.into_iter().collect();
++        writers.sort_unstable_by(|a, b| b.1[0].cmp(&a.1[0]));
++        let wr: Vec<String> = writers
++            .iter()
++            .map(|(site, v)| {
++                format!(
++                    "{}:{}: {} changes, waited for readers {:.1} ms (longest {:.1}), held {:.1} ms (longest {:.1}), {} announced a change",
++                    site.0,
++                    site.1,
++                    v[0],
++                    v[1] as f64 / 1e3,
++                    v[2] as f64 / 1e3,
++                    v[3] as f64 / 1e3,
++                    v[4] as f64 / 1e3,
++                    bytes_text(if v[0] == 0 { 0 } else { (v[5] / v[0]) as usize })
++                )
++            })
++            .collect();
++        tracing::info!(
++            "mapping lock by site (VICTORY_MAP_LOCK_SITES=1, NM1), last 5 s: readers that waited, by site, thread and \
++             VICTORY_TEXBACK_RANGED arm: [{}]; the longest waits over 1 ms: [{}]; writers by site: [{}]",
++            r.join("; "),
++            l.join("; "),
++            wr.join("; ")
++        );
++    }
+     static MOVED: Condvar = Condvar::new();
+     static WRITER: Mutex<()> = Mutex::new(());
+ 
+@@ -4076,29 +4288,52 @@ pub(crate) mod fine {
+         }
+     }
+ 
+-    pub(crate) struct WriteGuard(#[allow(dead_code)] MutexGuard<'static, ()>);
++    /// The writer's turn (`WRITER`), and with `VICTORY_MAP_LOCK_SITES=1` its caller and when its change began.
++    pub(crate) struct WriteGuard(#[allow(dead_code)] MutexGuard<'static, ()>, Option<(&'static Location<'static>, std::time::Instant)>);
+ 
+     impl Drop for WriteGuard {
+         fn drop(&mut self) {
+-            state().writer = None;
++            {
++                let mut s = state();
++                s.writer = None;
++                s.note = None;
++            }
+             MOVED.notify_all();
++            if let Some((site, began)) = self.1 {
++                let us = began.elapsed().as_micros() as u64;
++                with_sites(|s| {
++                    let e = s.writers.entry(site_of(site)).or_default();
++                    e[3] += us;
++                    e[4] = e[4].max(us);
++                });
++            }
+             // (`WRITER` goes after this, with the field.)
+         }
+     }
+ 
++    #[track_caller]
+     pub(crate) fn read(from: usize, to: usize) -> ReadGuard {
++        let site = Location::caller();
+         let mut s = state();
+         let mut waiting = None;
++        // (NM1, sites) The writer met at the wait's start, and the count of changes then.
++        let mut met = None;
+         while s.writer.as_deref().is_some_and(|w| overlaps(w, from, to)) {
+-            waiting.get_or_insert_with(std::time::Instant::now);
++            if waiting.is_none() {
++                waiting = Some((std::time::Instant::now(), super::changes()));
++                met = s.note;
++            }
+             s = MOVED.wait(s).unwrap_or_else(|e| e.into_inner());
+         }
+         let ticket = s.next;
+         s.next += 1;
+         s.readers.push((from, to, ticket));
+         drop(s);
+-        if let Some(waiting) = waiting {
+-            self::waited(waiting);
++        if let Some((waiting, changes)) = waiting {
++            let us = self::waited(waiting);
++            if sites() {
++                reader_waited(site, from, to, us, met, changes);
++            }
+         } else {
+             N[3].fetch_add(1, Relaxed);
+         }
+@@ -4119,10 +4354,18 @@ pub(crate) mod fine {
+         Some(ReadGuard(ticket))
+     }
+ 
++    #[track_caller]
+     pub(crate) fn write(ranges: &[(usize, usize)]) -> WriteGuard {
++        let site = Location::caller();
+         let one = WRITER.lock().unwrap_or_else(|e| e.into_inner());
++        let noted = sites();
++        let announced = std::time::Instant::now();
++        let bytes = ranges.iter().fold(0usize, |b, r| b.saturating_add(r.1.saturating_sub(r.0)));
+         let mut s = state();
+         s.writer = Some(ranges.to_vec());
++        if noted {
++            s.note = Some(WNote { site, first: ranges.first().copied().unwrap_or_default(), n: ranges.len(), bytes, since: announced });
++        }
+         let others = s.readers.iter().any(|r| !overlaps(ranges, r.0, r.1));
+         while s.readers.iter().any(|r| overlaps(ranges, r.0, r.1)) {
+             s = MOVED.wait(s).unwrap_or_else(|e| e.into_inner());
+@@ -4132,7 +4375,19 @@ pub(crate) mod fine {
+         }
+         drop(s);
+         N[6].fetch_add(1, Relaxed);
+-        WriteGuard(one)
++        let began = noted.then(|| {
++            let began = std::time::Instant::now();
++            let us = began.duration_since(announced).as_micros() as u64;
++            with_sites(|s| {
++                let e = s.writers.entry(site_of(site)).or_default();
++                e[0] += 1;
++                e[1] += us;
++                e[2] = e[2].max(us);
++                e[5] = e[5].saturating_add(bytes as u64);
++            });
++            (site, began)
++        });
++        WriteGuard(one, began)
+     }
+ 
+     /// Since the last line: reader waits, their µs, the longest; readers that
+@@ -4140,12 +4395,13 @@ pub(crate) mod fine {
+     /// memory went on (the fine lock's gain); changes.
+     static N: [AtomicU64; 7] = [const { AtomicU64::new(0) }; 7];
+ 
+-    /// A reader waited from `since` until now.
+-    pub(crate) fn waited(since: std::time::Instant) {
++    /// A reader waited from `since` until now: the µs.
++    pub(crate) fn waited(since: std::time::Instant) -> u64 {
+         let us = since.elapsed().as_micros() as u64;
+         N[0].fetch_add(1, Relaxed);
+         N[1].fetch_add(us, Relaxed);
+         N[2].fetch_max(us, Relaxed);
++        us
+     }
+ 
+     pub(crate) fn refused() {
+@@ -4173,7 +4429,74 @@ pub(crate) mod fine {
+             n[6],
+             n[5]
+         );
++        if sites() {
++            sites_line();
++        }
+     }
++
++    /// (NM1) The lock's rules, as `VICTORY_TEXBACK_RANGED` relies on them: a ranged reader waits only for a writer
++    /// whose ranges overlap its own, a whole-address reader for every writer, a writer only for readers it overlaps.
++    #[cfg(test)]
++    mod nmlock {
++        use super::{read, write};
++        use std::sync::atomic::{AtomicBool, Ordering};
++        use std::sync::{Arc, mpsc};
++        use std::time::Duration;
++
++        /// Runs `f` on a thread of its own; whether it has finished `ms` later, and its handle.
++        fn after(ms: u64, f: impl FnOnce() + Send + 'static) -> (bool, std::thread::JoinHandle<()>) {
++            let done = Arc::new(AtomicBool::new(false));
++            let d = done.clone();
++            let h = std::thread::spawn(move || {
++                f();
++                d.store(true, Ordering::SeqCst);
++            });
++            std::thread::sleep(Duration::from_millis(ms));
++            (done.load(Ordering::SeqCst), h)
++        }
++
++        #[test]
++        fn nmlock_readers_wait_only_for_writers_they_overlap() {
++            let _one = super::super::nmlock_tests_one();
++            const A: usize = 0x7a_0000_0000;
++            // A writer of [A, A + 1 MiB) holds its change until told.
++            let (go, hold) = mpsc::channel::<()>();
++            let (began, started) = mpsc::channel::<()>();
++            let writer = std::thread::spawn(move || {
++                let _w = write(&[(A, A + (1 << 20))]);
++                began.send(()).unwrap();
++                hold.recv().unwrap();
++            });
++            started.recv().unwrap();
++            // Another range: at once. An overlapping range and the whole address space: not until the change is done.
++            let (disjoint, h0) = after(100, || drop(read(A + (2 << 20), A + (3 << 20))));
++            assert!(disjoint, "a reader of other memory waited for a change");
++            let (inside, h1) = after(100, || drop(read(A + 0x1000, A + 0x2000)));
++            let (whole, h2) = after(100, || drop(read(0, usize::MAX)));
++            assert!(!inside, "a reader of the changing range went on");
++            assert!(!whole, "a whole-address reader went on during a change");
++            go.send(()).unwrap();
++            for h in [writer, h0, h1, h2] {
++                h.join().unwrap();
++            }
++            // A writer waits for a reader of its range, not for a reader of another.
++            let r = read(A, A + 0x1000);
++            let (other, h3) = after(100, || drop(write(&[(A + (4 << 20), A + (5 << 20))])));
++            assert!(other, "a change waited for a reader of other memory");
++            let (same, h4) = after(100, || drop(write(&[(A + 0x800, A + 0x900)])));
++            assert!(!same, "a change began under a reader of its range");
++            drop(r);
++            h3.join().unwrap();
++            h4.join().unwrap();
++        }
++    }
++}
++
++/// (NM1) One at a time, for the tests that hold the fine lock's writer turn (`fine::nmlock`, `texback::nmlock`).
++#[cfg(test)]
++pub(crate) fn nmlock_tests_one() -> std::sync::MutexGuard<'static, ()> {
++    static ONE: std::sync::Mutex<()> = std::sync::Mutex::new(());
++    ONE.lock().unwrap_or_else(|e| e.into_inner())
+ }
+ 
+ /// The runtime mapped title memory `[at, at + len)`: what it shows is new,
+diff --git a/crates/victory-hle/src/modules/xmem.rs b/crates/victory-hle/src/modules/xmem.rs
+index e52f8f3..87aebdd 100644
+--- a/crates/victory-hle/src/modules/xmem.rs
++++ b/crates/victory-hle/src/modules/xmem.rs
+@@ -1591,7 +1591,10 @@ mod remap_meter {
+ }
+ 
+ /// [`victory_gpu::title_memory_remapping_in`], its wait for the mapping lock
+-/// counted by the remap meter.
++/// counted by the remap meter. (NM1) `#[track_caller]`: with
++/// `VICTORY_MAP_LOCK_SITES=1` the change is counted by the mapping call that
++/// made it (this file's line).
++#[track_caller]
+ fn remapping_in(ranges: &[(usize, usize)]) -> TimedRemapping {
+     if !remap_meter::on() {
+         return TimedRemapping(Some(victory_gpu::title_memory_remapping_in(ranges)));

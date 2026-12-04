@@ -1,0 +1,3 @@
+$env:NO_COLOR = '1'
+$set = [IO.File]::ReadAllText('E:\crash\victory-scarlett-5080-runs\fault-sites\tools\k5\dump3-set.txt')
+powershell -File E:\crash\victory-scarlett-5080-runs\fault-sites\tools\run.ps1 pl-dump-3 420 "$set" -Build planes-15 -Saves bench-saves -ConsoleProfile series-s -Who "WARPED PLANES ped draw dump (views, per-mesh offsets) - PICTURE FIXES - engineer K5" *> E:\crash\victory-scarlett-5080-runs\fault-sites\tools\k5\pl-dump-3.queue.log

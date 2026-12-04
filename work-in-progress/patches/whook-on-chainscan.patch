@@ -1,0 +1,2600 @@
+diff --git a/crates/victory-gpu/src/ledger.rs b/crates/victory-gpu/src/ledger.rs
+index 4426780..b107a6a 100644
+--- a/crates/victory-gpu/src/ledger.rs
++++ b/crates/victory-gpu/src/ledger.rs
+@@ -74,6 +74,17 @@ pub(crate) fn where_class(at: usize) -> usize {
+     wide::class_of(at)
+ }
+ 
++/// (WH1, `crate::wcensus`) The H-V1 class of the streaming views' 4 KiB slot at `at`: 0 none told, 1 virtual chunks
++/// only (CPU objects), 2 a physical chunk (GPU data).
++#[cfg(feature = "diagnostics")]
++pub(crate) fn census_slot_class(at: usize) -> u8 {
++    match told::slot_class(at) {
++        told::SLOT_VIRTUAL => 1,
++        told::SLOT_PHYSICAL => 2,
++        _ => 0,
++    }
++}
++
+ /// (Engineer R, `crate::host::pull`) The pool's exempt range (pool C), or nothing.
+ pub(crate) fn pool_range() -> (usize, usize) {
+     if count() > 0 { range(0) } else { (0, 0) }
+@@ -566,6 +577,10 @@ pub(crate) fn cached_bound(ranges: &mut dyn Iterator<Item = (usize, usize)>) {
+ pub fn gpu_cached_region(start: usize, len: usize) {
+     if len != 0 {
+         wide::gpu_cached(start, len);
++        // (WH1, `VICTORY_TOLD_COPIES_WIDE=2`) The copy stubs' second range takes it in.
++        if copies_wide_level() >= 2 {
++            copies_wide_take(start, start.saturating_add(len));
++        }
+     }
+ }
+ 
+@@ -976,6 +991,18 @@ fn told_src(at: usize, len: usize, kind: u64, src: u64) {
+     if len == 0 {
+         return;
+     }
++    // (WH1, `VICTORY_WRITER_CENSUS`) Heard by the writer census while a round listens to these bytes.
++    #[cfg(feature = "diagnostics")]
++    crate::wcensus::told(
++        at,
++        len,
++        match kind {
++            ALLOC => crate::wcensus::T_ALLOC,
++            AT_WRITE => crate::wcensus::T_AT,
++            _ => crate::wcensus::T_AFTER,
++        },
++        src as u8,
++    );
+     // (Engineer T, `VICTORY_TEX_TOLD`) Textures are told of every hooked writer of the title's (after its bytes, or
+     // before them: an allocation or a tell at the write).
+     crate::textold::told(at, len, if kind == AFTER { crate::textold::S_HOOK } else { crate::textold::S_BEFORE });
+@@ -2412,6 +2439,14 @@ fn drain_with(submission: bool) {
+         wcslots::at_drain();
+         // (U2, `VICTORY_CB_PLACE`) The constant uploaders' alignment, once; the pool's pages.
+         crate::cbplace::at_drain();
++        // (WH1, `VICTORY_TOLD_COPIES_WIDE=1`) Its line.
++        if copies_wide() {
++            copies_wide_line();
++        }
++        // (WH1, `VICTORY_TOLD_D_FIXED=1`) Its line.
++        if d_fixed_asked() {
++            d_fixed_line();
++        }
+     }
+     // (Round 9) The told classes go by the drains whatever the pool's and D and E's modes are.
+     {
+@@ -3363,6 +3398,36 @@ const W_CORE3: usize = W_COPIED + 24;
+ /// (U2, `VICTORY_SUBRENDER_TELL`) Subrender 0x1435a3b80, and its stub's Rust function.
+ const W_SUB_FN: usize = W_COPIED + 25;
+ const W_SUB_TOLD: usize = W_COPIED + 26;
++/// (WH1) The third allocator core's stub's Rust function: `victory_ledger_wrote`, or the writer census's alone.
++const W_CORE3_TOLD: usize = W_COPIED + 27;
++/// (WH1, `VICTORY_TOLD_COPIES_WIDE=1`) The copy stubs' second range.
++const W_LO2: usize = W_COPIED + 28;
++const W_HI2: usize = W_COPIED + 29;
++/// (WH1, `VICTORY_TOLD_D_FIXED=1`) The D fixed region writer 0x1450ebad0, and its stub's Rust function.
++const W_D_FN: usize = W_COPIED + 30;
++const W_D_TOLD: usize = W_COPIED + 31;
++
++/// (WH1, `VICTORY_WRITER_CENSUS_OFF_HOOKS=1`) The third allocator core put in for the writer census alone: its blocks
++/// are told to the census, to no consumer.
++pub extern "system" fn victory_census_core3(at: usize, len: usize) {
++    let _ = std::panic::catch_unwind(|| {
++        #[cfg(feature = "diagnostics")]
++        crate::wcensus::told(at, len, crate::wcensus::T_OFF_CORE3, 0);
++        let _ = (at, len);
++    });
++}
++
++/// (WH1) Whether `VICTORY_TOLD_POOL_WRITERS` bit 1 is in for the writer census alone (asked for: not).
++fn core3_census_only() -> bool {
++    #[cfg(feature = "diagnostics")]
++    {
++        std::env::var("VICTORY_TOLD_POOL_WRITERS").is_err() && crate::wcensus::off_hooks()
++    }
++    #[cfg(not(feature = "diagnostics"))]
++    {
++        false
++    }
++}
+ 
+ /// (U2, upload hooks item 3, `VICTORY_SUBRENDER_TELL=verify`) Subrender (0x1435a3b80, one caller: the call at
+ /// 0x140013a73) writes, after its last write-back (0x1435a4a2c, `[block, end)`), a 0x5c-byte record at
+@@ -3458,6 +3523,153 @@ fn subrender_stub(at: usize) -> Vec<u8> {
+ /// [`subrender_stub`]'s unwind information: `UWOP_ALLOC_SMALL` of 0x38 at 4.
+ const SUB_UNWIND: [u8; 8] = [0x01, 0x04, 0x01, 0x00, 0x04, 0x02 | ((0x38 - 8) / 8) << 4, 0x00, 0x00];
+ 
++// ---- (WH1, `VICTORY_TOLD_D_FIXED=1`, default off) The D fixed region's writer, told after each of its stores.
++//
++// 0x1450ebad0(list set `p1`, value `p2`, list `p3` 0..3, `p4`, `p5` on the stack) appends one dword to a list of D's
++// fixed region (a hole of the told D/E: guarded, 3.5-9 faults a frame, round 28A/32): when the bin's range is not
++// empty (`uVar8 > uVar13`, the names of `fault-sites/ghidra/out/0x1450ebad0.c`) it bumps the bin's counter
++// (`[[p1+0x58] + 4 + uVar13*0x14]`) and stores `p2` at `[p1+0x28+8*p3] + 4*(p5*p4 + old counter)` (0x1450ebb82 /
++// 0x1450ebc64, the region's only stores, `ghidra-findings.md` Q1.5). Its 8 calls, all in 0x1450eb750 (0x1450eb901 ..
++// 0x1450eba9a), go to a stub that calls it as it was called (the fifth copied) and then tells that dword: the bin's
++// counter is read after the call (less one), from fields the call does not write. Telling a hole changes no consumer
++// today (`told_src` cuts tells to exempt and told memory): it is what NM1 needs to make the region exempt, and the
++// census sees it.
++
++const D_FIXED_FN: usize = 0x1_450e_bad0;
++const D_FIXED_CALLS: [usize; 8] = [0x1_450e_b901, 0x1_450e_b98b, 0x1_450e_b9a5, 0x1_450e_b9bf, 0x1_450e_ba34, 0x1_450e_ba5e, 0x1_450e_ba7c, 0x1_450e_ba9a];
++/// 0x1450ebad0's first instructions (`push r15 .. push rbx; sub rsp, 0x18; mov r11, [rcx+0x10]; mov r10d, 0x6c`).
++const D_FIXED_ENTRY: [u8; 26] = [
++    0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x56, 0x57, 0x55, 0x53, 0x48, 0x83, 0xec, 0x18, 0x4c, 0x8b, 0x59, 0x10, 0x41, 0xba, 0x6c, 0x00, 0x00, 0x00,
++];
++
++fn d_fixed_asked() -> bool {
++    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
++    *ON.get_or_init(|| {
++        let on = std::env::var("VICTORY_TOLD_D_FIXED").is_ok_and(|v| v.trim() == "1");
++        if on {
++            tracing::info!("ledger: D's fixed region told after each store of its writer 0x1450ebad0 (VICTORY_TOLD_D_FIXED=1, WH1); line \"told D fixed\" every 5 s");
++        }
++        on
++    })
++}
++
++/// The calls of 0x1450ebad0 (runtime), if its entry and every call are as read.
++fn d_fixed_calls(image: usize) -> Option<Vec<usize>> {
++    const PREFERRED: usize = 0x1_4000_0000;
++    let f = D_FIXED_FN - PREFERRED + image;
++    // SAFETY: the title's own code, mapped and readable.
++    let entry = unsafe { (f as *const [u8; 26]).read_unaligned() };
++    if entry != D_FIXED_ENTRY {
++        return None;
++    }
++    let calls: Vec<usize> = D_FIXED_CALLS.iter().map(|&c| c - PREFERRED + image).collect();
++    // SAFETY: as above.
++    let all = calls.iter().all(|&c| unsafe {
++        let b = (c as *const [u8; 5]).read_unaligned();
++        b[0] == 0xe8 && (c as i64 + 5 + i32::from_le_bytes([b[1], b[2], b[3], b[4]]) as i64) as usize == f
++    });
++    all.then_some(calls)
++}
++
++/// Tells since the line: stores told, calls that stored nothing, calls whose fields could not be read.
++static D_FIXED_N: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
++
++/// Where 0x1450ebad0 stored, after its call (`read` reads a u32 or u64 of the title's at an address), or `None` when the
++/// bin was empty (it stored nothing) or `p3` is not a list. Pure but for `read`, for the tests.
++pub(crate) fn d_fixed_store(p1: usize, p3: u32, p4: u32, p5: u32, read32: impl Fn(usize) -> u32, read64: impl Fn(usize) -> usize) -> Option<usize> {
++    let set = read64(p1 + 0x10);
++    let (lo, hi): (Option<usize>, usize) = match p3 {
++        0 => (None, 0x6c),
++        1 => (Some(0x6c), 0x70),
++        2 => (Some(0x70), 0x74),
++        3 => (Some(0x74), 0x78),
++        _ => return None,
++    };
++    let start = lo.map_or(0, |o| read32(set + o));
++    let end = read32(set + hi);
++    let base = read32(set + 0x80).wrapping_mul(p4).wrapping_add(read32(set + 0x68));
++    let (first, last) = (base.wrapping_add(start), base.wrapping_add(end));
++    if last <= first {
++        return None;
++    }
++    let counter = read32(read64(p1 + 0x58) + 4 + first as usize * 0x14);
++    let index = p5.wrapping_mul(p4).wrapping_add(counter.wrapping_sub(1));
++    Some(read64(p1 + 0x28 + 8 * p3 as usize) + 4 * index as usize)
++}
++
++/// For machine code: the D fixed region's writer returned; its first, third, fourth and fifth arguments.
++pub extern "system" fn victory_d_fixed_told(p1: usize, p3: usize, p4: usize, p5: usize) {
++    let _ = std::panic::catch_unwind(|| {
++        if p1 == 0 {
++            D_FIXED_N[2].fetch_add(1, Relaxed);
++            return;
++        }
++        // SAFETY: the list set and its tables, which the title's writer has just read and written on this thread.
++        let read32 = |a: usize| unsafe { (a as *const u32).read_unaligned() };
++        let read64 = |a: usize| unsafe { (a as *const usize).read_unaligned() };
++        match d_fixed_store(p1, p3 as u32, p4 as u32, p5 as u32, read32, read64) {
++            Some(at) => {
++                D_FIXED_N[0].fetch_add(1, Relaxed);
++                told_src(at, 4, AFTER, wide::SRC_OTHER);
++            }
++            None => {
++                D_FIXED_N[1].fetch_add(1, Relaxed);
++            }
++        }
++    });
++}
++
++fn d_fixed_line() {
++    static LAST: std::sync::Mutex<Option<(std::time::Instant, u64)>> = std::sync::Mutex::new(None);
++    let Ok(mut last) = LAST.try_lock() else { return };
++    let frame = crate::frame::current();
++    let (since, f0) = *last.get_or_insert((std::time::Instant::now(), frame));
++    if since.elapsed().as_secs() < 5 {
++        return;
++    }
++    *last = Some((std::time::Instant::now(), frame));
++    let frames = frame.saturating_sub(f0).max(1) as f64;
++    let v: Vec<u64> = D_FIXED_N.iter().map(|n| n.swap(0, Relaxed)).collect();
++    tracing::info!(
++        "told D fixed (VICTORY_TOLD_D_FIXED=1, WH1), per frame: {:.1} stores of 0x1450ebad0 told (4 B each), {:.1} calls that stored nothing, {:.1} not read",
++        v[0] as f64 / frames,
++        v[1] as f64 / frames,
++        v[2] as f64 / frames
++    );
++}
++
++/// The stub the D fixed writer's calls go to: called with its arguments (`rcx`, `rdx`, `r8`, `r9`, the fifth at
++/// `[rsp+0x28]`), it calls the writer with the same (the fifth copied), then `told(rcx, r8, r9, fifth)`; no result.
++/// 00 `sub rsp,0x48` 04 `mov [rsp+0x28],rcx` 09 `mov [rsp+0x30],r8` 0e `mov [rsp+0x38],r9` 13 `mov rax,[rsp+0x70]`
++/// 18 `mov [rsp+0x20],rax` 1d `mov [rsp+0x40],rax` 22 `call [fn]` 28.. the four loads, 3c `call [told]` 42 `add rsp,
++/// 0x48` 46 `ret`.
++fn call5_stub(at: usize, w_fn: usize, w_told: usize) -> Vec<u8> {
++    // stub-bytes-begin: call5
++    let mut code: Vec<u8> = vec![
++        0x48, 0x83, 0xec, 0x48, // 00 sub rsp, 0x48
++        0x48, 0x89, 0x4c, 0x24, 0x28, // 04 mov [rsp+0x28], rcx
++        0x4c, 0x89, 0x44, 0x24, 0x30, // 09 mov [rsp+0x30], r8
++        0x4c, 0x89, 0x4c, 0x24, 0x38, // 0e mov [rsp+0x38], r9
++        0x48, 0x8b, 0x44, 0x24, 0x70, // 13 mov rax, [rsp+0x70] (the fifth)
++        0x48, 0x89, 0x44, 0x24, 0x20, // 18 mov [rsp+0x20], rax
++        0x48, 0x89, 0x44, 0x24, 0x40, // 1d mov [rsp+0x40], rax
++        0xff, 0x15, 0, 0, 0, 0, // 22 call [rip+fn]
++        0x48, 0x8b, 0x4c, 0x24, 0x28, // 28 mov rcx, [rsp+0x28]
++        0x48, 0x8b, 0x54, 0x24, 0x30, // 2d mov rdx, [rsp+0x30]
++        0x4c, 0x8b, 0x44, 0x24, 0x38, // 32 mov r8, [rsp+0x38]
++        0x4c, 0x8b, 0x4c, 0x24, 0x40, // 37 mov r9, [rsp+0x40]
++        0xff, 0x15, 0, 0, 0, 0, // 3c call [rip+told]
++        0x48, 0x83, 0xc4, 0x48, // 42 add rsp, 0x48
++        0xc3, // 46 ret
++    ];
++    // stub-bytes-end
++    wide::fix_words(&mut code, at, &[(0x24, 0x28, w_fn), (0x3e, 0x42, w_told)]);
++    code
++}
++
++/// [`call5_stub`]'s unwind information: `UWOP_ALLOC_SMALL` of 0x48 at 4.
++const CALL5_UNWIND: [u8; 8] = [0x01, 0x04, 0x01, 0x00, 0x04, 0x02 | ((0x48 - 8) / 8) << 4, 0x00, 0x00];
++
+ /// (Round 31) `VICTORY_TOLD_POOL_WRITERS=<bits>` (default 0): the title's writers of persistent pool blocks that the
+ /// re-bind tell found rewritten, told at the write. Bit 1: the third allocator core's blocks (0x144d9f450: the small
+ /// records 0x140188430 fills), told as the pool's two cores' blocks are.
+@@ -3547,6 +3759,156 @@ fn copy_stub_words(at: usize, real: usize, lo: usize, hi: usize, copied: usize)
+ /// one slot (`UWOP_ALLOC_SMALL` of 0x38 bytes at offset 0x20) and its padding.
+ const COPY_UNWIND: [u8; 8] = [0x01, 0x20, 0x01, 0x00, 0x20, 0x02 | ((0x38 - 8) / 8) << 4, 0x00, 0x00];
+ 
++/// (WH1, `VICTORY_TOLD_COPIES_WIDE=1`, default off) The title's `memcpy`, `memmove` and `memset` told after their
++/// bytes for a destination in a second range too: the streaming views and the heaps in their address range
++/// (`[0x1_0000_0000, 0xd_0000_0000)`: the views' two addresses, the cached GPU memory, the wc arena), not only the pool
++/// and D/E (`fault-sites/write-paths.md`: the stub tail-jumped for every other destination, so every title copy into
++/// the views and the cached GPU memory went untold). Copies into the in-place wc arena are left out by the Rust side
++/// (the card reads them where they are).
++pub(crate) fn copies_wide() -> bool {
++    copies_wide_level() != 0
++}
++
++/// `VICTORY_TOLD_COPIES_WIDE`: 0 off; 1 the views' address range; 2 that and the cached GPU memory (the title's general
++/// heap, `ghidra-findings-2.md` Q4: GPU-read arrays share its pages with CPU state, so `2` calls through for most of
++/// the title's heap copies: measure before keeping it).
++fn copies_wide_level() -> u8 {
++    static ON: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
++    *ON.get_or_init(|| {
++        let level = match std::env::var("VICTORY_TOLD_COPIES_WIDE").as_deref().map(str::trim) {
++            Ok("1") => 1,
++            Ok("2") => 2,
++            _ => 0,
++        };
++        if level != 0 {
++            tracing::info!(
++                level,
++                lo = format_args!("{COPIES_WIDE_LO:#x}"),
++                hi = format_args!("{COPIES_WIDE_HI:#x}"),
++                "ledger: the title's memcpy/memmove/memset told after their bytes in a second range too (VICTORY_TOLD_COPIES_WIDE, WH1): \
++                 1 the views' address range, 2 and the cached GPU memory; less the in-place wc arena; line \"told copies wide\" every 5 s"
++            );
++        }
++        level
++    })
++}
++const COPIES_WIDE_LO: usize = 0x1_0000_0000;
++const COPIES_WIDE_HI: usize = 0xd_0000_0000;
++/// The second range now: the views' address range and every cached GPU memory allocation (`gpu_cached_region`).
++static COPIES_WIDE: [AtomicUsize; 2] = [AtomicUsize::new(COPIES_WIDE_LO), AtomicUsize::new(COPIES_WIDE_HI)];
++/// Since the line: copies told in the second range and their bytes, copies left out in the in-place arena, copies
++/// in the second range that met no class of graphics memory (the cost of the range's width).
++static COPIES_WIDE_N: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
++
++/// (WH1) The second range widened to `[a, b)` too; the stubs' words follow (once they exist).
++fn copies_wide_take(a: usize, b: usize) {
++    let lo = COPIES_WIDE[0].fetch_min(a, SeqCst).min(a);
++    let hi = COPIES_WIDE[1].fetch_max(b, SeqCst).max(b);
++    let words = WORDS.load(Acquire);
++    if words != 0 {
++        // SAFETY: the stubs' words, in a read-write page of ours that is never freed.
++        unsafe {
++            (*((words + 8 * W_LO2) as *const AtomicU64)).store(lo as u64, SeqCst);
++            (*((words + 8 * W_HI2) as *const AtomicU64)).store(hi as u64, SeqCst);
++        }
++    }
++    tracing::info!(lo = format_args!("{lo:#x}"), hi = format_args!("{hi:#x}"), "told copies wide (VICTORY_TOLD_COPIES_WIDE=1, WH1): the second range takes in cached GPU memory");
++}
++
++/// (WH1, `VICTORY_TOLD_COPIES_WIDE=1`) For machine code: [`copy_stub_wide`]'s Rust side, after the call.
++pub extern "system" fn victory_ledger_copied_wide(at: usize, len: usize) {
++    let _ = std::panic::catch_unwind(|| {
++        let pool = if count() > 0 { range(0) } else { (0, 0) };
++        if (COPIES_WIDE[0].load(Relaxed)..COPIES_WIDE[1].load(Relaxed)).contains(&at) && !wide::contains(at) && !(pool.0..pool.1).contains(&at) {
++            if crate::wcinplace::mode() == 1 && crate::wcinplace::contains(at, 1) {
++                COPIES_WIDE_N[2].fetch_add(1, Relaxed);
++                return;
++            }
++            COPIES_WIDE_N[0].fetch_add(1, Relaxed);
++            COPIES_WIDE_N[1].fetch_add(len as u64, Relaxed);
++            match wide::class_of(at) {
++                4 => {
++                    COPIES_WIDE_N[3].fetch_add(1, Relaxed);
++                }
++                9 => {
++                    COPIES_WIDE_N[4].fetch_add(1, Relaxed);
++                }
++                _ => {}
++            }
++        }
++        told_src(at, len, AFTER, wide::SRC_COPY);
++    });
++}
++
++/// (WH1) The wide copies' line, every 5 s (from the drains).
++fn copies_wide_line() {
++    static LAST: std::sync::Mutex<Option<(std::time::Instant, u64)>> = std::sync::Mutex::new(None);
++    let Ok(mut last) = LAST.try_lock() else { return };
++    let frame = crate::frame::current();
++    let (since, f0) = *last.get_or_insert((std::time::Instant::now(), frame));
++    if since.elapsed().as_secs() < 5 {
++        return;
++    }
++    *last = Some((std::time::Instant::now(), frame));
++    let frames = frame.saturating_sub(f0).max(1) as f64;
++    let v: Vec<u64> = COPIES_WIDE_N.iter().map(|n| n.swap(0, Relaxed)).collect();
++    tracing::info!(
++        "told copies wide (VICTORY_TOLD_COPIES_WIDE=1, WH1), per frame: {:.1} title copies told in the second range ({:.1} KiB; of them \
++         {:.1} into no class of graphics memory, {:.1} into the cached GPU memory), {:.1} into the in-place wc arena left out; range {:#x}..{:#x}",
++        v[0] as f64 / frames,
++        v[1] as f64 / 1024.0 / frames,
++        v[3] as f64 / frames,
++        v[4] as f64 / frames,
++        v[2] as f64 / frames,
++        COPIES_WIDE[0].load(Relaxed),
++        COPIES_WIDE[1].load(Relaxed),
++    );
++}
++
++/// (WH1) [`copy_stub_words`] with a second range (`lo2`, `hi2`): a destination meeting either is called through and
++/// told; any other goes on at once (the tail jump), as before. Bytes (offset, instruction):
++/// 00 `cmp rcx,[hi]` 07 `jae 16` 09 `lea rax,[rcx+r8]` 0d `cmp rax,[lo]` 14 `ja 32` 16 `cmp rcx,[hi2]` 1d `jae 2c`
++/// 1f `lea rax,[rcx+r8]` 23 `cmp rax,[lo2]` 2a `ja 32` 2c `jmp [real]` 32.. as [`copy_stub_words`] from its `sub rsp`.
++fn copy_stub_wide(at: usize, real: usize, lo: usize, hi: usize, lo2: usize, hi2: usize, copied: usize) -> Vec<u8> {
++    // stub-bytes-begin: copy-wide
++    let mut code: Vec<u8> = vec![
++        0x48, 0x3b, 0x0d, 0, 0, 0, 0, // 00 cmp rcx, [rip+hi]
++        0x73, 0x0d, // 07 jae 0x16
++        0x4a, 0x8d, 0x04, 0x01, // 09 lea rax, [rcx+r8]
++        0x48, 0x3b, 0x05, 0, 0, 0, 0, // 0d cmp rax, [rip+lo]
++        0x77, 0x1c, // 14 ja 0x32
++        0x48, 0x3b, 0x0d, 0, 0, 0, 0, // 16 cmp rcx, [rip+hi2]
++        0x73, 0x0d, // 1d jae 0x2c
++        0x4a, 0x8d, 0x04, 0x01, // 1f lea rax, [rcx+r8]
++        0x48, 0x3b, 0x05, 0, 0, 0, 0, // 23 cmp rax, [rip+lo2]
++        0x77, 0x06, // 2a ja 0x32
++        0xff, 0x25, 0, 0, 0, 0, // 2c jmp [rip+real]
++        0x48, 0x83, 0xec, 0x38, // 32 sub rsp, 0x38
++        0x48, 0x89, 0x4c, 0x24, 0x20, // 36 mov [rsp+0x20], rcx
++        0x4c, 0x89, 0x44, 0x24, 0x28, // 3b mov [rsp+0x28], r8
++        0xff, 0x15, 0, 0, 0, 0, // 40 call [rip+real]
++        0x48, 0x89, 0x44, 0x24, 0x30, // 46 mov [rsp+0x30], rax
++        0x48, 0x8b, 0x4c, 0x24, 0x20, // 4b mov rcx, [rsp+0x20]
++        0x48, 0x8b, 0x54, 0x24, 0x28, // 50 mov rdx, [rsp+0x28]
++        0xff, 0x15, 0, 0, 0, 0, // 55 call [rip+copied]
++        0x48, 0x8b, 0x44, 0x24, 0x30, // 5b mov rax, [rsp+0x30]
++        0x48, 0x83, 0xc4, 0x38, // 60 add rsp, 0x38
++        0xc3, // 64 ret
++    ];
++    // stub-bytes-end
++    for (disp, next, word) in
++        [(0x03, 0x07, hi), (0x10, 0x14, lo), (0x19, 0x1d, hi2), (0x26, 0x2a, lo2), (0x2e, 0x32, real), (0x42, 0x46, real), (0x57, 0x5b, copied)]
++    {
++        let d = (crate::pooltable::STUB_PAGE + 8 * word) as i64 - (at + next) as i64;
++        code[disp..disp + 4].copy_from_slice(&(d as i32).to_le_bytes());
++    }
++    code
++}
++
++/// [`copy_stub_wide`]'s unwind information: a prologue to the end of its `sub rsp` at 0x32 (0x36), one slot
++/// (`UWOP_ALLOC_SMALL` of 0x38 bytes at offset 0x36).
++const COPY_WIDE_UNWIND: [u8; 8] = [0x01, 0x36, 0x01, 0x00, 0x36, 0x02 | ((0x38 - 8) / 8) << 4, 0x00, 0x00];
++
+ /// An import of the title's that is hooked: which function (0 `memcpy`, 1
+ /// `memmove`, 2 `memset`), the DLL it names, and its import table slot.
+ struct Import {
+@@ -3750,12 +4112,23 @@ fn install() {
+         }
+     }
+     let mut reals = [0usize; IMPORTS_MOST];
++    // (WH1, `VICTORY_TOLD_COPIES_WIDE=1`) The stubs with a second range, and their Rust side.
++    let wide_copies = copies_wide();
++    if wide_copies {
++        word(W_LO2, COPIES_WIDE[0].load(SeqCst));
++        word(W_HI2, COPIES_WIDE[1].load(SeqCst));
++        word(W_COPIED, victory_ledger_copied_wide as *const () as usize);
++    }
+     for (k, import) in slots.iter().enumerate() {
+         // SAFETY: an import table slot of the title's (`import_slots`), bound before the title ran.
+         reals[k] = unsafe { (*(import.slot as *const AtomicUsize)).load(SeqCst) };
+         if reals[k] != 0 {
+             word(W_REAL + k, reals[k]);
+-            put(COPY_AT[k], copy_stub(COPY_AT[k], W_REAL + k), &COPY_UNWIND, &mut code);
++            if wide_copies {
++                put(COPY_AT[k], copy_stub_wide(COPY_AT[k], W_REAL + k, W_LO, W_HI, W_LO2, W_HI2, W_COPIED), &COPY_WIDE_UNWIND, &mut code);
++            } else {
++                put(COPY_AT[k], copy_stub(COPY_AT[k], W_REAL + k), &COPY_UNWIND, &mut code);
++            }
+         }
+     }
+     if let Some(w) = wide {
+@@ -3807,13 +4180,19 @@ fn install() {
+         put(PALETTE_AT, palette_stub(PALETTE_AT), &PALETTE_UNWIND, &mut code);
+     }
+     // (Round 31, `VICTORY_TOLD_POOL_WRITERS` bit 1) The third allocator core: the same stub as the pool's two cores'.
+-    let core3 = if pool_writers() & 1 != 0 { crate::pooltable::third_core() } else { None };
+-    if pool_writers() & 1 != 0 && core3.is_none() {
++    // (WH1) Or for the writer census alone (`VICTORY_WRITER_CENSUS_OFF_HOOKS=1`).
++    let core3_census = core3_census_only();
++    let core3 = if pool_writers() & 1 != 0 || core3_census { crate::pooltable::third_core() } else { None };
++    if (pool_writers() & 1 != 0 || core3_census) && core3.is_none() {
+         tracing::warn!("ledger: VICTORY_TOLD_POOL_WRITERS bit 1: the third allocator core (0x144d9f450) not found by its bytes: not hooked");
+     }
+     if let Some((c3, _)) = &core3 {
+         word(W_CORE3, *c3);
+-        put(CORE3_AT, crate::pooltable::make_stub(CORE3_AT, W_CORE3, W_WROTE), &crate::pooltable::STUB_UNWIND, &mut code);
++        word(W_CORE3_TOLD, if core3_census { victory_census_core3 as *const () as usize } else { victory_ledger_wrote as *const () as usize });
++        put(CORE3_AT, crate::pooltable::make_stub(CORE3_AT, W_CORE3, W_CORE3_TOLD), &crate::pooltable::STUB_UNWIND, &mut code);
++        if core3_census {
++            tracing::info!("ledger: the third allocator core (0x144d9f450) put in for the writer census alone (VICTORY_WRITER_CENSUS_OFF_HOOKS=1): its blocks reach no consumer");
++        }
+     }
+     // (U2, `VICTORY_SUBRENDER_TELL=verify`) Subrender's one call, when its bytes are as expected (0x33 bytes at 0xd00).
+     const SUB_AT: usize = 0xd00;
+@@ -3826,6 +4205,17 @@ fn install() {
+         word(W_SUB_TOLD, victory_subrender_done as *const () as usize);
+         put(SUB_AT, subrender_stub(SUB_AT), &SUB_UNWIND, &mut code);
+     }
++    // (WH1, `VICTORY_TOLD_D_FIXED=1`) The D fixed region writer's 8 calls (0x47 bytes at 0xd40).
++    const D_FIXED_AT: usize = 0xd40;
++    let d_fixed = if d_fixed_asked() { d_fixed_calls(image) } else { None };
++    if d_fixed_asked() && d_fixed.is_none() {
++        tracing::warn!("ledger: VICTORY_TOLD_D_FIXED: 0x1450ebad0's entry or one of its 8 calls not as expected: not hooked");
++    }
++    if d_fixed.is_some() {
++        word(W_D_FN, D_FIXED_FN - 0x1_4000_0000 + image);
++        word(W_D_TOLD, victory_d_fixed_told as *const () as usize);
++        put(D_FIXED_AT, call5_stub(D_FIXED_AT, W_D_FN, W_D_TOLD), &CALL5_UNWIND, &mut code);
++    }
+     // (Round 31) The FidelityFX DLL's copy stubs: their real functions are written when the DLL is found (a drain on).
+     let ffx_stubs = ffx::asked();
+     if ffx_stubs {
+@@ -3959,6 +4349,11 @@ fn install() {
+             tracing::warn!("ledger wide: not every wide hook is in: what is not hooked is not told, and verify counts it missed");
+         }
+     }
++    // (WH1, `VICTORY_TOLD_D_FIXED=1`) The D fixed region writer's calls to their stub.
++    if let Some(calls) = &d_fixed {
++        let done = calls.iter().filter(|&&c| crate::pooltable::redirect_call(c, page + D_FIXED_AT)).count();
++        tracing::info!(calls = calls.len(), redirected = done, "ledger: D's fixed region writer 0x1450ebad0's calls to their stub (VICTORY_TOLD_D_FIXED=1, WH1)");
++    }
+     // (U2, `VICTORY_SUBRENDER_TELL=verify`) Subrender's call to its stub.
+     if let Some((call, _)) = sub_call {
+         let done = crate::pooltable::redirect_call(call, page + SUB_AT);
+@@ -3983,3 +4378,153 @@ fn install() {
+         );
+     }
+ }
++
++#[cfg(test)]
++mod whook {
++    use super::*;
++
++    static TOLD: [AtomicUsize; 3] = [const { AtomicUsize::new(0) }; 3];
++
++    extern "system" fn real(d: *mut u8, s: *const u8, n: usize) -> *mut u8 {
++        // SAFETY: the test's own buffers, as the stub passes them on.
++        unsafe { std::ptr::copy(s, d, n) };
++        d
++    }
++
++    extern "system" fn copied(at: usize, len: usize) {
++        TOLD[0].store(at, SeqCst);
++        TOLD[1].store(len, SeqCst);
++        TOLD[2].fetch_add(1, SeqCst);
++    }
++
++    /// (WH1) The two-range copy stub, run natively: called through and told for a destination meeting either range,
++    /// a tail jump for any other (bytes copied, the function's result returned in every case).
++    #[test]
++    fn the_wide_copy_stub_tells_a_destination_in_either_range_only() {
++        use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_EXECUTE_READ, PAGE_READWRITE, VirtualAlloc, VirtualFree, VirtualProtect};
++        const AT: usize = 0x200;
++        let (w_real, w_copied, w_lo, w_hi, w_lo2, w_hi2) = (0, 1, 2, 3, 4, 5);
++        // SAFETY: a fresh allocation of our own: code page, then words page.
++        let page = unsafe { VirtualAlloc(std::ptr::null(), 2 * crate::pooltable::STUB_PAGE, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE) } as usize;
++        assert_ne!(page, 0);
++        let words = page + crate::pooltable::STUB_PAGE;
++        // SAFETY: the words page, read-write, ours.
++        let word = |i: usize, v: usize| unsafe { ((words + 8 * i) as *mut u64).write(v as u64) };
++        let code = copy_stub_wide(AT, w_real, w_lo, w_hi, w_lo2, w_hi2, w_copied);
++        assert_eq!(code.len(), 0x65);
++        // SAFETY: our code page, read-write until protected below.
++        unsafe { std::ptr::copy_nonoverlapping(code.as_ptr(), (page + AT) as *mut u8, code.len()) };
++        let mut old = 0u32;
++        // SAFETY: our page; only its protection changes.
++        assert_ne!(unsafe { VirtualProtect(page as *const _, crate::pooltable::STUB_PAGE, PAGE_EXECUTE_READ, &mut old) }, 0);
++        word(w_real, real as *const () as usize);
++        word(w_copied, copied as *const () as usize);
++        // SAFETY: the stub has the signature of `memcpy` (Windows x64), checked byte by byte above.
++        let stub: extern "system" fn(*mut u8, *const u8, usize) -> *mut u8 = unsafe { std::mem::transmute(page + AT) };
++        let mut a = vec![0u8; 256];
++        let mut b = vec![0u8; 256];
++        let mut c = vec![0u8; 256];
++        let src: Vec<u8> = (1..=64).collect();
++        let (pa, pb, pc) = (a.as_mut_ptr() as usize, b.as_mut_ptr() as usize, c.as_mut_ptr() as usize);
++        word(w_lo, pa);
++        word(w_hi, pa + 256);
++        word(w_lo2, pb + 64);
++        word(w_hi2, pb + 256);
++        let n0 = TOLD[2].load(SeqCst);
++        // The first range.
++        assert_eq!(stub(a.as_mut_ptr(), src.as_ptr(), 64) as usize, pa);
++        assert_eq!((TOLD[0].load(SeqCst), TOLD[1].load(SeqCst), TOLD[2].load(SeqCst)), (pa, 64, n0 + 1));
++        assert_eq!(&a[..64], &src[..]);
++        // The second range, a copy that only reaches into it from below its start.
++        assert_eq!(stub((pb + 56) as *mut u8, src.as_ptr(), 16) as usize, pb + 56);
++        assert_eq!((TOLD[0].load(SeqCst), TOLD[1].load(SeqCst), TOLD[2].load(SeqCst)), (pb + 56, 16, n0 + 2));
++        // Just below it: not told.
++        stub((pb + 32) as *mut u8, src.as_ptr(), 32);
++        assert_eq!(TOLD[2].load(SeqCst), n0 + 2);
++        // Neither: the tail jump, the bytes copied, nothing told.
++        assert_eq!(stub(c.as_mut_ptr(), src.as_ptr(), 64) as usize, pc);
++        assert_eq!(TOLD[2].load(SeqCst), n0 + 2);
++        assert_eq!(&c[..64], &src[..]);
++        // The second range off (0, 0): b's copies go on untold.
++        word(w_lo2, 0);
++        word(w_hi2, 0);
++        stub(b.as_mut_ptr(), src.as_ptr(), 32);
++        assert_eq!(TOLD[2].load(SeqCst), n0 + 2);
++        assert_eq!(&b[..32], &src[..32]);
++        // SAFETY: our allocation, no longer used.
++        unsafe { VirtualFree(page as *mut _, 0, MEM_RELEASE) };
++    }
++
++    /// (WH1) Where the D fixed region's writer stored, from the fields it read and the bin counter it bumped (a fake
++    /// memory: the list set, its owner fields, the counters, the lists).
++    #[test]
++    fn the_d_fixed_store_is_found_from_the_bumped_counter() {
++        use std::collections::HashMap;
++        let (p1, set, counters, list2) = (0x1000usize, 0x2000usize, 0x3000usize, 0x9000usize);
++        let mut m32: HashMap<usize, u32> = HashMap::new();
++        let mut m64: HashMap<usize, usize> = HashMap::new();
++        m64.insert(p1 + 0x10, set);
++        m64.insert(p1 + 0x58, counters);
++        m64.insert(p1 + 0x28 + 8 * 2, list2);
++        // set: +0x68 base 5, +0x80 stride 10, the bin range of list 2: [+0x70, +0x74) = [3, 7).
++        m32.insert(set + 0x68, 5);
++        m32.insert(set + 0x80, 10);
++        m32.insert(set + 0x70, 3);
++        m32.insert(set + 0x74, 7);
++        // p4 = 2: base 25, first = 28; the bin's counter after the bump: 12 (it was 11).
++        m32.insert(counters + 4 + 28 * 0x14, 12);
++        let r32 = |a: usize| *m32.get(&a).unwrap_or(&0);
++        let r64 = |a: usize| *m64.get(&a).unwrap_or(&0);
++        // p5 = 7: index 7*2 + 11 = 25.
++        assert_eq!(d_fixed_store(p1, 2, 2, 7, r32, r64), Some(list2 + 4 * 25));
++        // An empty bin (end <= start): nothing stored.
++        m32.insert(set + 0x74, 3);
++        let r32 = |a: usize| *m32.get(&a).unwrap_or(&0);
++        assert_eq!(d_fixed_store(p1, 2, 2, 7, r32, r64), None);
++        // Not a list.
++        assert_eq!(d_fixed_store(p1, 4, 2, 7, |_| 1, |_| 0), None);
++    }
++
++    static CALL5: [AtomicUsize; 9] = [const { AtomicUsize::new(0) }; 9];
++
++    extern "system" fn writer5(a: usize, b: usize, c: usize, d: usize, e: usize) {
++        for (i, v) in [a, b, c, d, e].into_iter().enumerate() {
++            CALL5[i].store(v, SeqCst);
++        }
++    }
++
++    extern "system" fn told4(a: usize, c: usize, d: usize, e: usize) {
++        for (i, v) in [a, c, d, e].into_iter().enumerate() {
++            CALL5[5 + i].store(v, SeqCst);
++        }
++    }
++
++    /// (WH1) The call-site stub of the D fixed writer, run natively: the writer gets its five arguments, then the told
++    /// side its first, third, fourth and fifth.
++    #[test]
++    fn the_call5_stub_calls_through_with_five_arguments_then_tells_four() {
++        use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_EXECUTE_READ, PAGE_READWRITE, VirtualAlloc, VirtualFree, VirtualProtect};
++        const AT: usize = 0xd40;
++        // SAFETY: a fresh allocation of our own: code page, then words page.
++        let page = unsafe { VirtualAlloc(std::ptr::null(), 2 * crate::pooltable::STUB_PAGE, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE) } as usize;
++        assert_ne!(page, 0);
++        let words = page + crate::pooltable::STUB_PAGE;
++        let code = call5_stub(AT, 1, 2);
++        assert_eq!(code.len(), 0x47);
++        // SAFETY: our pages; the code copied, then the page made executable.
++        unsafe {
++            std::ptr::copy_nonoverlapping(code.as_ptr(), (page + AT) as *mut u8, code.len());
++            ((words + 8) as *mut u64).write(writer5 as *const () as usize as u64);
++            ((words + 16) as *mut u64).write(told4 as *const () as usize as u64);
++            let mut old = 0u32;
++            assert_ne!(VirtualProtect(page as *const _, crate::pooltable::STUB_PAGE, PAGE_EXECUTE_READ, &mut old), 0);
++        }
++        // SAFETY: the stub takes the writer's five arguments (checked byte by byte above).
++        let stub: extern "system" fn(usize, usize, usize, usize, usize) = unsafe { std::mem::transmute(page + AT) };
++        stub(0x11, 0x22, 0x33, 0x44, 0x55);
++        let got: Vec<usize> = CALL5.iter().map(|v| v.load(SeqCst)).collect();
++        assert_eq!(got, vec![0x11, 0x22, 0x33, 0x44, 0x55, 0x11, 0x33, 0x44, 0x55]);
++        // SAFETY: our allocation, no longer used.
++        unsafe { VirtualFree(page as *mut _, 0, MEM_RELEASE) };
++    }
++}
+diff --git a/crates/victory-gpu/src/ledger/cachedw.rs b/crates/victory-gpu/src/ledger/cachedw.rs
+index 77f3f25..5cbd4dd 100644
+--- a/crates/victory-gpu/src/ledger/cachedw.rs
++++ b/crates/victory-gpu/src/ledger/cachedw.rs
+@@ -39,10 +39,38 @@ fn bits() -> u32 {
+             None => 0,
+         };
+         let dyn_verts = std::env::var(DYN).is_ok_and(|v| v.trim() == "1") || super::ab_bit(DYN).is_some();
+-        cached | if dyn_verts { 8 } else { 0 }
++        let asked = cached | if dyn_verts { 8 } else { 0 };
++        // (WH1, `VICTORY_WRITER_CENSUS_OFF_HOOKS=1`) What is not asked for is put in for the writer census alone.
++        #[cfg(feature = "diagnostics")]
++        if crate::wcensus::off_hooks() {
++            CENSUS_ONLY.store(!asked & 15, Relaxed);
++            if !asked & 15 != 0 {
++                tracing::info!(
++                    bits = format_args!("{:#b}", !asked & 15),
++                    "told cached writers: put in for the writer census alone (VICTORY_WRITER_CENSUS_OFF_HOOKS=1): their tells reach no consumer"
++                );
++            }
++            return 15;
++        }
++        asked
+     })
+ }
+ 
++/// (WH1) The bits of [`bits`] put in for the writer census alone: their tells go to the census, to no consumer.
++static CENSUS_ONLY: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
++
++/// Whether hook `bit`'s tells are the census's alone (and given to it if so).
++#[inline]
++fn census_only(bit: u32, at: usize, len: usize, tag: u8) -> bool {
++    if CENSUS_ONLY.load(Relaxed) & bit == 0 {
++        return false;
++    }
++    #[cfg(feature = "diagnostics")]
++    crate::wcensus::told(at, len, tag, 0);
++    let _ = (at, len, tag);
++    true
++}
++
+ /// Whether this phase tells the dynamic vertices ([`DYN`] in a `VICTORY_AB` list).
+ #[inline]
+ fn dyn_live() -> bool {
+@@ -78,6 +106,9 @@ extern "system" fn verts_told(ctx: usize, count: usize, stride: usize, _: usize)
+             let (at, len) = (block + stride * used, count * stride);
+             N[6].fetch_add(1, Relaxed);
+             N[8].fetch_add(len as u64, Relaxed);
++            if census_only(8, at, len, 19) {
++                return;
++            }
+             super::victory_ledger_wrote(at, len);
+         }
+     });
+@@ -120,6 +151,10 @@ fn tell(at: usize, len: usize, k: usize) {
+     }
+     N[2 * k].fetch_add(1, Relaxed);
+     N[2 * k + 1].fetch_add(len as u64, Relaxed);
++    // (WH1) Bits 1, 2, 4 for k 0, 1, 2; the census's tags 16, 17, 18.
++    if census_only(1 << k, at, len, 16 + k as u8) {
++        return;
++    }
+     super::told::tell(at, len, super::told::SRC_HOOK_BEFORE);
+ }
+ 
+diff --git a/crates/victory-gpu/src/ledger/retstub.rs b/crates/victory-gpu/src/ledger/retstub.rs
+index e6ad21f..8eca4c1 100644
+--- a/crates/victory-gpu/src/ledger/retstub.rs
++++ b/crates/victory-gpu/src/ledger/retstub.rs
+@@ -12,6 +12,15 @@ pub(crate) const RS_LO: usize = 8;
+ pub(crate) const RS_LEN: usize = 9;
+ pub(crate) const RS_PARTS: usize = 10;
+ pub(crate) const RS_BLOCKS: usize = 11;
++/// (WH1, `VICTORY_TOLD_VIEWS_STORES_GPU=1`) The GPU view's start less the CPU view's (0: off). A store through the GPU
++/// view (the instance writers store through it too: `nm-vv2-x-city`, the half store 0x1455c76f0 replayed in this
++/// stub, 56 bytes of a PHYSICAL slot untold) is marked at its CPU twin's part, which `views_bits_drain` tells (and
++/// `told::tell` stamps both views).
++pub(crate) const RS_DELTA: usize = 14;
++/// (WH1) Whether a store through the GPU view is marked (1) or only counted (0, `VICTORY_TOLD_VIEWS_STORES_GPU=count`).
++pub(crate) const RS_MARK_GPU: usize = 15;
++/// (WH1) Each stub's count of its marks through the GPU view (`store_stub`'s `count`): words 16, 17, 18.
++pub(crate) const RS_COUNT: usize = 16;
+ 
+ /// What a stub marks: the address `lea r10, [..]` makes (its bytes), before which it replays `replay`.
+ pub(crate) struct StoreSite {
+@@ -37,8 +46,9 @@ pub(crate) const SITE_HALF: StoreSite = StoreSite {
+     marks: &[&[0x4c, 0x8d, 0x54, 0x02, 0x3c]], // lea r10, [rdx+rax+0x3c]
+ };
+ 
+-/// The stub for `site`, placed `at` (absolute) with its words at `words` (absolute), ending in `ret`.
+-pub(crate) fn store_stub(site: &StoreSite, at: usize, words: usize) -> Vec<u8> {
++/// The stub for `site`, placed `at` (absolute) with its words at `words` (absolute), ending in `ret`; `count` the
++/// word that counts its marks through the GPU view.
++pub(crate) fn store_stub(site: &StoreSite, at: usize, words: usize, count: usize) -> Vec<u8> {
+     let mut c: Vec<u8> = site.replay.to_vec();
+     // A rip-relative operand whose disp32 ends the instruction: patched to word `w`.
+     let rip = |c: &mut Vec<u8>, head: &[u8], w: usize| {
+@@ -51,8 +61,22 @@ pub(crate) fn store_stub(site: &StoreSite, at: usize, words: usize) -> Vec<u8> {
+         c.extend_from_slice(lea);
+         rip(&mut c, &[0x4c, 0x2b, 0x15], RS_LO); // sub r10, [rip+lo]
+         rip(&mut c, &[0x4c, 0x3b, 0x15], RS_LEN); // cmp r10, [rip+len]
++        // (WH1) In the CPU view: marked; else the same offset in the GPU view (delta 0: the same test again, no mark).
++        c.extend_from_slice(&[0x72, 0]); // jb mark
++        let jb = c.len();
++        rip(&mut c, &[0x4c, 0x2b, 0x15], RS_DELTA); // sub r10, [rip+delta]
++        rip(&mut c, &[0x4c, 0x3b, 0x15], RS_LEN); // cmp r10, [rip+len]
+         c.extend_from_slice(&[0x73, 0]); // jae next
+         let jae = c.len();
++        rip(&mut c, &[0xf0, 0x48, 0xff, 0x05], count); // lock inc qword [rip+count]
++        // cmp byte [rip+mark_gpu], 0 (its disp32 is followed by the immediate)
++        c.extend_from_slice(&[0x80, 0x3d]);
++        let d = (words + 8 * RS_MARK_GPU) as i64 - (at + c.len() + 5) as i64;
++        c.extend_from_slice(&(d as i32).to_le_bytes());
++        c.push(0);
++        c.extend_from_slice(&[0x74, 0]); // je next (counted only)
++        let je = c.len();
++        c[jb - 1] = (c.len() - jb) as u8;
+         c.extend_from_slice(&[0x49, 0xc1, 0xea, 0x0c]); // shr r10, 12: the 4 KiB part
+         rip(&mut c, &[0x4c, 0x8b, 0x1d], RS_PARTS); // mov r11, [rip+parts]
+         c.extend_from_slice(&[0x4d, 0x0f, 0xa3, 0x13]); // bt [r11], r10
+@@ -64,6 +88,7 @@ pub(crate) fn store_stub(site: &StoreSite, at: usize, words: usize) -> Vec<u8> {
+         c.extend_from_slice(&[0x72, 0x05]); // jc +5
+         c.extend_from_slice(&[0xf0, 0x4d, 0x0f, 0xab, 0x13]); // lock bts [r11], r10
+         c[jae - 1] = (c.len() - jae) as u8;
++        c[je - 1] = (c.len() - je) as u8;
+     }
+     c.push(0xc3); // ret
+     c
+diff --git a/crates/victory-gpu/src/ledger/submit.rs b/crates/victory-gpu/src/ledger/submit.rs
+index ebbc60d..d9c3581 100644
+--- a/crates/victory-gpu/src/ledger/submit.rs
++++ b/crates/victory-gpu/src/ledger/submit.rs
+@@ -439,6 +439,9 @@ pub(crate) fn submitted(blocks: &[Block]) {
+     let drain = super::DRAIN_NO.load(Relaxed);
+     count(C_LISTS, 1);
+     let tell = |r: (usize, usize)| {
++        // (WH1, `VICTORY_WRITER_CENSUS`) Heard by the writer census.
++        #[cfg(feature = "diagnostics")]
++        crate::wcensus::told(r.0, r.1 - r.0, crate::wcensus::T_SUBMIT, 0);
+         super::each_exempt(r.0, r.1 - r.0, |a, b| {
+             if !super::push(a, ((b - a).min(u32::MAX as usize) as u64) | super::AFTER) {
+                 super::spill(a, b);
+@@ -500,6 +503,8 @@ pub(super) fn age_out(drain_no: u64, new: &mut Vec<(usize, usize)>) {
+             parts.close(b.at, b.end);
+             if b.word & HELD == 0 {
+                 count(C_HOLD_AGED, 1);
++                #[cfg(feature = "diagnostics")]
++                crate::wcensus::told(b.at, b.end - b.at, crate::wcensus::T_AGED, 0);
+                 super::each_exempt(b.at, b.end - b.at, |a, c| new.push((a, c)));
+             }
+         }
+@@ -578,6 +583,10 @@ pub(crate) fn guard(ranges: &mut dyn Iterator<Item = (usize, usize)>) {
+             }
+         }
+         if !segment.is_empty() {
++            #[cfg(feature = "diagnostics")]
++            for &(a, b) in &segment {
++                crate::wcensus::told(a, b - a, crate::wcensus::T_REBIND, 0);
++            }
+             let mut store = super::STORE.write().unwrap_or_else(|e| e.into_inner());
+             super::publish(&mut store, segment);
+         }
+@@ -612,6 +621,10 @@ pub(crate) fn guard(ranges: &mut dyn Iterator<Item = (usize, usize)>) {
+         }
+     }
+     count(C_GUARD_SEGMENTS, 1);
++    #[cfg(feature = "diagnostics")]
++    for &(a, b) in &segment {
++        crate::wcensus::told(a, b - a, crate::wcensus::T_REBIND, 1);
++    }
+     let mut store = super::STORE.write().unwrap_or_else(|e| e.into_inner());
+     super::publish(&mut store, segment);
+ }
+diff --git a/crates/victory-gpu/src/ledger/told.rs b/crates/victory-gpu/src/ledger/told.rs
+index 6911484..9b70337 100644
+--- a/crates/victory-gpu/src/ledger/told.rs
++++ b/crates/victory-gpu/src/ledger/told.rs
+@@ -618,6 +618,19 @@ fn tell_group(src: u8) -> usize {
+ /// `[at, at + len)` was (or is being) written by `src`.
+ #[inline]
+ pub(crate) fn tell(at: usize, len: usize, src: u8) {
++    // (WH1, `VICTORY_WRITER_CENSUS`) Heard by the writer census while a round listens to these bytes.
++    #[cfg(feature = "diagnostics")]
++    crate::wcensus::told(
++        at,
++        len,
++        match src {
++            SRC_OURS => crate::wcensus::T_OURS,
++            SRC_HANDOUT | SRC_HOOK_BEFORE => crate::wcensus::T_BEFORE,
++            SRC_SUBMITTED => crate::wcensus::T_SUBMIT,
++            _ => crate::wcensus::T_HOOK,
++        },
++        src,
++    );
+     // (Round 28B, `VICTORY_WC_TEXTURE_TELLS`) Textures in the wc arena are told of every tell there (with
+     // `VICTORY_WC_INPLACE=1` the arena is no told region: this is all that is left of the class's tells).
+     crate::wcinplace::told(at, len, usize::from(src == SRC_OURS));
+@@ -1526,7 +1539,7 @@ fn install_hooks() {
+                 tracing::warn!(store = name, hits = hits[k].len(), "told: a views store stub's bytes are not found once (or not as expected): left out (VICTORY_TOLD_VIEWS=1 stays off)");
+                 continue;
+             }
+-            let stub = store_stub(site, page + stub_at, words);
++            let stub = store_stub(site, page + stub_at, words, RS_COUNT + k);
+             code[*stub_at..stub_at + stub.len()].copy_from_slice(&stub);
+             stores.push((at, *len, page + stub_at, name));
+         }
+@@ -4159,18 +4172,72 @@ fn views_bits_arm() {
+     };
+     word(RS_PARTS).store(parts.as_ptr() as u64, Relaxed);
+     word(RS_BLOCKS).store(blocks.as_ptr() as u64, Relaxed);
++    // (WH1, `VICTORY_TOLD_VIEWS_STORES_GPU=1|count`) Stores through the GPU view marked at their CPU twin too (`1`),
++    // or counted only (`count`); counted in both.
++    let delta = match region_of_sub(VIEW_GPU) {
++        Some(g) if views_stores_gpu() != 0 && g.end - g.start == *len && g.start > *lo => g.start - *lo,
++        _ => 0,
++    };
++    word(RS_MARK_GPU).store(u64::from(views_stores_gpu() == 1), Relaxed);
++    word(RS_DELTA).store(delta as u64, Relaxed);
+     word(RS_LO).store(*lo as u64, Relaxed);
+     word(RS_LEN).store(*len as u64, Release);
+     tracing::info!(
+         start = format_args!("{lo:#x}"),
+         len = format_args!("{len:#x}"),
+         stubs = VIEW_STORES.load(Relaxed),
+-        "told: the views store stubs mark from now on (round 15, VICTORY_TOLD_VIEWS)"
++        gpu_view_delta = format_args!("{delta:#x}"),
++        "told: the views store stubs mark from now on (round 15, VICTORY_TOLD_VIEWS; WH1: a delta not 0 = stores through the GPU \
++         view marked too, VICTORY_TOLD_VIEWS_STORES_GPU=1)"
++    );
++}
++
++/// (WH1) `VICTORY_TOLD_VIEWS_STORES_GPU=1` (default off): the views store stubs (instance transform 0x144f14830, hide
++/// 0x140a124e0, half 0x1455c76f0) mark a store through the GPU view at its CPU twin's part. Off, such a store is marked
++/// nowhere and goes untold (NM1's `nm-vv2-x-city`: the half store, 56 bytes of a PHYSICAL slot, through the GPU view).
++fn views_stores_gpu() -> u8 {
++    static ON: OnceLock<u8> = OnceLock::new();
++    *ON.get_or_init(|| match std::env::var("VICTORY_TOLD_VIEWS_STORES_GPU").as_deref().map(str::trim) {
++        Ok("1") => 1,
++        Ok("count") => 2,
++        _ => 0,
++    })
++}
++
++/// (WH1) Every 5 s from the drains, with `VICTORY_TOLD_VIEWS_STORES_GPU` set: the instance writers' stores through the
++/// GPU view a frame, by writer, with their bytes, and whether they were marked (told) or only counted.
++fn views_stores_gpu_line() {
++    static LAST: Mutex<Option<(std::time::Instant, u64)>> = Mutex::new(None);
++    let words = STORE_WORDS.load(Acquire);
++    if views_stores_gpu() == 0 || words == 0 {
++        return;
++    }
++    let Ok(mut last) = LAST.try_lock() else { return };
++    let frame = crate::frame::current();
++    let (since, f0) = *last.get_or_insert((std::time::Instant::now(), frame));
++    if since.elapsed().as_secs() < 5 {
++        return;
++    }
++    *last = Some((std::time::Instant::now(), frame));
++    let frames = frame.saturating_sub(f0).max(1) as f64;
++    // SAFETY: the stubs' words page (read-write, ours, never freed), 8-aligned.
++    let take = |k: usize| unsafe { (*((words + 8 * (RS_COUNT + k)) as *const AtomicU64)).swap(0, Relaxed) } as f64 / frames;
++    // The transform leaf marks twice a store (its first and last byte), 0x30 bytes; the hide 4 bytes; the half 2.
++    let (t, h, f) = (take(0) / 2.0, take(1), take(2));
++    tracing::info!(
++        "told views, the instance writers' stores through the GPU view (VICTORY_TOLD_VIEWS_STORES_GPU={}, WH1), per frame: transform \
++         0x144f14830 {t:.1} ({:.2} KiB), hide 0x140a124e0 {h:.1} ({:.2} KiB), half 0x1455c76f0 {f:.1} ({:.2} KiB); {}",
++        if views_stores_gpu() == 1 { "1" } else { "count" },
++        t * 48.0 / 1024.0,
++        h * 4.0 / 1024.0,
++        f * 2.0 / 1024.0,
++        if views_stores_gpu() == 1 { "marked at their CPU twin: told at the drain" } else { "counted only: NOT told (as without the switch)" }
+     );
+ }
+ 
+ /// (Each drain) What the store stubs marked, told (after their bytes: the stubs run at the stores' end).
+ fn views_bits_drain() {
++    views_stores_gpu_line();
+     let Some((lo, _, parts, blocks)) = VIEW_BITS.get() else {
+         return;
+     };
+@@ -5555,3 +5622,69 @@ impl Drop for Timed {
+         self.0.fetch_add(self.1.elapsed().as_nanos() as u64, Relaxed);
+     }
+ }
++
++#[cfg(test)]
++mod whook_stubs {
++    use super::*;
++
++    /// (WH1) The views store stub, run natively (the hide site: `lea r10, [rcx+0xc]`): a store in the CPU view is
++    /// marked at its part and block; one in the GPU view at its CPU twin's only with the delta set; others nowhere.
++    #[test]
++    fn a_store_through_the_gpu_view_is_marked_at_its_cpu_twin_with_the_delta() {
++        use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_EXECUTE_READ, PAGE_READWRITE, VirtualAlloc, VirtualFree, VirtualProtect};
++        const AT: usize = 0x500;
++        let (lo, len, delta) = (0x1_0000_0000usize, 0x6_0000_0000usize, 0x6_0000_0000usize);
++        // SAFETY: a fresh allocation of our own: code page, then words page.
++        let page = unsafe { VirtualAlloc(std::ptr::null(), 2 * crate::pooltable::STUB_PAGE, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE) } as usize;
++        assert_ne!(page, 0);
++        let words = page + crate::pooltable::STUB_PAGE;
++        let code = store_stub(&SITE_HIDE, page + AT, words, RS_COUNT);
++        // SAFETY: our code page, read-write until protected below.
++        unsafe { std::ptr::copy_nonoverlapping(code.as_ptr(), (page + AT) as *mut u8, code.len()) };
++        let mut old = 0u32;
++        // SAFETY: our page; only its protection changes.
++        assert_ne!(unsafe { VirtualProtect(page as *const _, crate::pooltable::STUB_PAGE, PAGE_EXECUTE_READ, &mut old) }, 0);
++        let parts: Vec<u64> = vec![0; len / 4096 / 64];
++        let blocks: Vec<u64> = vec![0; len / BLOCK / 64];
++        // SAFETY: the words page, read-write, ours.
++        let word = |i: usize, v: usize| unsafe { ((words + 8 * i) as *mut u64).write(v as u64) };
++        word(RS_LO, lo);
++        word(RS_LEN, len);
++        word(RS_PARTS, parts.as_ptr() as usize);
++        word(RS_BLOCKS, blocks.as_ptr() as usize);
++        word(RS_DELTA, 0);
++        word(RS_MARK_GPU, 1);
++        word(RS_COUNT, 0);
++        // SAFETY: the stub reads rcx, writes r10, r11, the flags and the bitmaps, and returns (checked above).
++        let stub: extern "system" fn(usize) = unsafe { std::mem::transmute(page + AT) };
++        let bit = |v: &Vec<u64>, i: usize| v[i / 64] >> (i % 64) & 1 != 0;
++        // The CPU view: part 0x12345 (and its block) marked.
++        let cpu = lo + 0x12345 * 4096 + 0x100;
++        stub(cpu - 0xc);
++        assert!(bit(&parts, 0x12345) && bit(&blocks, 0x12345 / 16));
++        // The GPU view with the delta 0: nothing.
++        let gpu = lo + delta + 0x23456 * 4096 + 0x80;
++        stub(gpu - 0xc);
++        assert!(!bit(&parts, 0x23456));
++        assert_eq!(unsafe { ((words + 8 * RS_COUNT) as *const u64).read() }, 0, "nothing counted without the delta");
++        // With the delta, counted only: counted, not marked.
++        word(RS_DELTA, delta);
++        word(RS_MARK_GPU, 0);
++        stub(gpu - 0xc);
++        assert!(!bit(&parts, 0x23456));
++        assert_eq!(unsafe { ((words + 8 * RS_COUNT) as *const u64).read() }, 1);
++        // Marked: its CPU twin's part, counted again; a CPU-view store is not counted.
++        word(RS_MARK_GPU, 1);
++        stub(gpu - 0xc);
++        assert!(bit(&parts, 0x23456) && bit(&blocks, 0x23456 / 16));
++        stub(cpu - 0xc);
++        assert_eq!(unsafe { ((words + 8 * RS_COUNT) as *const u64).read() }, 2);
++        // Below the CPU view and past the GPU view: nothing new.
++        let before = parts.iter().map(|w| w.count_ones()).sum::<u32>();
++        stub(lo - 0x1000);
++        stub(lo + delta + len + 0x1000);
++        assert_eq!(parts.iter().map(|w| w.count_ones()).sum::<u32>(), before);
++        // SAFETY: our allocation, no longer used.
++        unsafe { VirtualFree(page as *mut _, 0, MEM_RELEASE) };
++    }
++}
+diff --git a/crates/victory-gpu/src/lib.rs b/crates/victory-gpu/src/lib.rs
+index e942472..d288c43 100644
+--- a/crates/victory-gpu/src/lib.rs
++++ b/crates/victory-gpu/src/lib.rs
+@@ -155,6 +155,9 @@ mod watch;
+ // (Round 27) VICTORY_WC_READ_CENSUS=1: who reads the wc arena on the CPU (diagnostics builds).
+ #[cfg(windows)]
+ mod wcread;
++// (WH1) VICTORY_WRITER_CENSUS=<classes>: who writes card-visible title memory, and whether a hook told it (diagnostics).
++#[cfg(all(windows, feature = "diagnostics"))]
++mod wcensus;
+ // (Round 27) VICTORY_WC_INPLACE=verify|1: the wc arena in the card's memory (verify built; 1 refused, fail closed).
+ #[cfg(windows)]
+ mod wcinplace;
+diff --git a/crates/victory-gpu/src/lockmeter.rs b/crates/victory-gpu/src/lockmeter.rs
+index a33c12b..406e0d1 100644
+--- a/crates/victory-gpu/src/lockmeter.rs
++++ b/crates/victory-gpu/src/lockmeter.rs
+@@ -592,6 +592,9 @@ pub(crate) fn note(source: Source, at: usize, len: usize) {
+ /// (`lib.rs` exports it as `kernel_will_write`) The runtime is about to have
+ /// the kernel write title memory for the title: noted, then as before.
+ pub fn kernel_will_write(at: usize, len: usize) {
++    // (WH1) The writer census's parts there are given back first.
++    #[cfg(all(windows, feature = "diagnostics"))]
++    crate::wcensus::release(at, len);
+     note(Source::KernelRead, at, len);
+     crate::watch::writing(at, len);
+ }
+diff --git a/crates/victory-gpu/src/refclass.rs b/crates/victory-gpu/src/refclass.rs
+index 5903abc..cb1fe93 100644
+--- a/crates/victory-gpu/src/refclass.rs
++++ b/crates/victory-gpu/src/refclass.rs
+@@ -225,6 +225,9 @@ pub(crate) fn compared(held: &[u8], title: &[u8]) {
+ /// in the card's memory (what was taken goes up again).
+ #[inline]
+ pub(crate) fn part(t0: u64, a: usize, b: usize, taken: usize, carded: bool) {
++    // (WH1, `VICTORY_WRITER_CENSUS`) The refreshed range offered to the writer census (with or without the meter).
++    #[cfg(feature = "diagnostics")]
++    crate::wcensus::buffer_part(a, b);
+     if t0 == 0 {
+         return;
+     }
+diff --git a/crates/victory-gpu/src/texture.rs b/crates/victory-gpu/src/texture.rs
+index a20cd7e..11d74bc 100644
+--- a/crates/victory-gpu/src/texture.rs
++++ b/crates/victory-gpu/src/texture.rs
+@@ -1839,6 +1839,12 @@ impl Staging {
+         use std::sync::atomic::Ordering::Relaxed;
+         let started = std::time::Instant::now();
+         let _texture = crate::timeline::span("a texture's refresh");
++        // (WH1, `VICTORY_WRITER_CENSUS`) The texture's memory offered to the writer census.
++        #[cfg(feature = "diagnostics")]
++        {
++            let (at, len) = self.memory();
++            crate::wcensus::texture_part(at, len);
++        }
+         let read = self.refresh_now();
+         let preparing = &crate::host::PREPARING;
+         preparing[2].fetch_add(started.elapsed().as_micros() as u64, Relaxed);
+diff --git a/crates/victory-gpu/src/titlewrite.rs b/crates/victory-gpu/src/titlewrite.rs
+index 36d2f4c..9ec8802 100644
+--- a/crates/victory-gpu/src/titlewrite.rs
++++ b/crates/victory-gpu/src/titlewrite.rs
+@@ -329,6 +329,21 @@ pub(crate) fn busiest() -> String {
+     all.iter().take(16).map(of).collect::<Vec<_>>().join(", ")
+ }
+ 
++/// (WH1, `VICTORY_WRITER_CENSUS`) The place and size of the store at the context's `rip`, where the decoder knows
++/// the instruction (plain stores and their locked kinds; not string or vector stores).
++#[cfg(feature = "diagnostics")]
++pub(crate) fn store_span(context: &windows_sys::Win32::System::Diagnostics::Debug::CONTEXT) -> Option<(usize, usize)> {
++    let rip = context.Rip as usize;
++    let mut code = [0u8; 15];
++    let n = (4096 - rip % 4096).min(15);
++    // SAFETY: the code that faulted, to the end of its page (the next may not be there).
++    let read = unsafe { crate::safecopy::copy(code.as_mut_ptr(), rip as *const u8, n) };
++    if !read {
++        return None;
++    }
++    decode::store(&code, context).map(|s| (s.at, s.size))
++}
++
+ /// Does the store that faulted at `at`, a byte of a guarded block, beside the
+ /// guards; `false` if it is to open the block (and nothing was done).
+ pub(crate) fn store(context: &mut windows_sys::Win32::System::Diagnostics::Debug::CONTEXT, at: usize) -> bool {
+diff --git a/crates/victory-gpu/src/watch.rs b/crates/victory-gpu/src/watch.rs
+index e945975..56264c6 100644
+--- a/crates/victory-gpu/src/watch.rs
++++ b/crates/victory-gpu/src/watch.rs
+@@ -2533,6 +2533,18 @@ static GUARDS: Mutex<Guards> = Mutex::new(Guards {
+     opened: std::collections::HashMap::with_hasher(std::hash::BuildHasherDefault::new()),
+ });
+ 
++/// (WH1, `VICTORY_WRITER_CENSUS`, `crate::wcensus`) Under the guards' lock: `f` runs only if the 64 KiB block of `at`
++/// is not the guards' (held, read-only by them, or left alone for a kernel write or a change of mapping).
++#[cfg(feature = "diagnostics")]
++pub(crate) fn census_unguarded<T>(at: usize, f: impl FnOnce() -> T) -> Option<T> {
++    let g = guards();
++    let block = at / BLOCK;
++    if g.protected.contains(block) || PROTECTED.any(block, block + 1) || g.left_alone(block) {
++        return None;
++    }
++    Some(f())
++}
++
+ /// (coder G) Runs `f` holding the guards' lock: no protection of theirs changes meanwhile.
+ pub(crate) fn with_guards_locked<T>(f: impl FnOnce() -> T) -> T {
+     let _g = guards();
+@@ -3546,6 +3558,9 @@ pub fn kernel_writing(at: usize, len: usize) -> KernelWrite {
+     // (Copy-back investigation) And the back read probe's.
+     #[cfg(feature = "diagnostics")]
+     readprobe::kernel_writing(at, len);
++    // (WH1) And the writer census's parts.
++    #[cfg(feature = "diagnostics")]
++    crate::wcensus::release(at, len);
+     crate::lockmeter::note(crate::lockmeter::Source::KernelRead, at, len);
+     let (first, last) = (at / BLOCK, at.saturating_add(len).div_ceil(BLOCK));
+     {
+@@ -3931,6 +3946,11 @@ pub fn title_memory_remapping() -> Remapping {
+ /// away or makes, even for a moment (the rest of a view unmapped and mapped
+ /// again), must be in `ranges`.
+ pub fn title_memory_remapping_in(ranges: &[(usize, usize)]) -> Remapping {
++    // (WH1) The writer census's parts under the change are given back before it.
++    #[cfg(feature = "diagnostics")]
++    for &(a, b) in ranges {
++        crate::wcensus::release(a, b.saturating_sub(a));
++    }
+     // (R2, `VICTORY_BACK_ON_MAP`) Candidates whose memory the change touches land what the card wrote first.
+     crate::host::backonmap::remapping(ranges);
+     // (Engineer R3, `VICTORY_SECTION_CARD`) Members there land their ahead pages first.
+@@ -4207,6 +4227,9 @@ pub fn title_memory_remapped(at: usize, len: usize) {
+ /// before the unmapping would leave the address guarded, clean and known by
+ /// its bits ([`PUBLISHED`]) with no view behind it.
+ pub fn title_memory_unmapping(at: usize, len: usize) {
++    // (WH1) The writer census's parts there are given back.
++    #[cfg(feature = "diagnostics")]
++    crate::wcensus::release(at, len);
+     // (Round 24) As above.
+     crate::round24::bump_range(at, len);
+     // (Round 13, H-V1) As above.
+@@ -4243,6 +4266,9 @@ pub fn title_memory_unmapping(at: usize, len: usize) {
+ /// was noted of its blocks (guarded, clean, absent) would be taken for true
+ /// of the next memory at the address.
+ pub fn title_memory_freed(at: usize, len: usize) {
++    // (WH1) The writer census's parts there are given back (with no length: those of the allocation's first 1 GiB).
++    #[cfg(feature = "diagnostics")]
++    crate::wcensus::release(at, if len != 0 { len } else { 1 << 30 });
+     // (Round 24) As above (the whole allocation when no length is given).
+     if crate::round24::clean_count_configured() {
+         crate::round24::bump_range(at, if len != 0 { len } else { allocation_end(at, at).saturating_sub(at).max(BLOCK) });
+@@ -4709,6 +4735,13 @@ pub(crate) fn install() {
+     }
+ 
+     unsafe fn on_write_timed(info: *mut EXCEPTION_POINTERS) -> i32 {
++        // (WH1, `VICTORY_WRITER_CENSUS`) A write into a part the writer census armed, or the single step after one:
++        // recorded, the thread goes on. First: such a part is no one else's.
++        #[cfg(feature = "diagnostics")]
++        // SAFETY: the exception being dispatched.
++        if unsafe { crate::wcensus::fault(info) } {
++            return EXCEPTION_CONTINUE_EXECUTION;
++        }
+         // (Round 27, `VICTORY_WC_READ_CENSUS`) A guard page of the wc arena's read census: noted, the access goes on.
+         // SAFETY: the exception being dispatched.
+         if unsafe { crate::wcread::fault(info) } {
+diff --git a/crates/victory-gpu/src/wcensus.rs b/crates/victory-gpu/src/wcensus.rs
+new file mode 100644
+index 0000000..1bd862e
+--- /dev/null
++++ b/crates/victory-gpu/src/wcensus.rs
+@@ -0,0 +1,1433 @@
++//! (WH1, `VICTORY_WRITER_CENSUS=<classes>`, diagnostics builds, default off) The writer census: who writes the
++//! card-visible title memory we keep host copies of, and whether a hook of ours told those bytes before the
++//! submission that reads them (`fault-sites/write-paths.md`).
++//!
++//! How (a census run, not a timing run):
++//! - Candidates: every refresh part of a buffer copy (`refclass::part`, by its class of title memory) and every
++//!   texture refresh (`Staging::refresh`) offers its range; a reservoir keeps a few 4 KiB parts a class.
++//! - Rounds, on a thread of the census's own (`victory-wcensus`): the round's parts are LISTENED to first (every tell
++//!   that names their bytes is recorded with its kind, the drain number and a global order number) for
++//!   [`LISTEN_DRAINS`] drains, so that a tell made before a write (an allocation handed out, a writer told at its
++//!   entry) is seen; then ARMED: made read-only, 4 KiB each (both addresses of a streaming-view page), under the
++//!   guards' lock and only where the guards do not hold the block; held for `VICTORY_WRITER_CENSUS_FRAMES` frames
++//!   (default 1); then given back; then listened to for [`SETTLE_DRAINS`] more drains (a tell after the bytes that
++//!   comes before the next submission).
++//! - A write into an armed part faults: the handler ([`fault`], first in `watch`'s vectored handler) records the
++//!   writing instruction and three return addresses (unwound), the store's place and size where the decoder knows
++//!   the instruction (`titlewrite::store_span`), keeps the part's bytes, makes the part writable and sets the trap
++//!   flag; after that one instruction ([`stepped`]) the part's bytes are compared with those kept (bytes changed) and
++//!   the part is made read-only again: every store is seen, up to `VICTORY_WRITER_CENSUS_TRAPS` (default 32) a part
++//!   a round; past that the part stays writable for the round (counted as saturated).
++//! - The kernel's writes for the title, changes of mapping and frees give the parts under them back first
++//!   ([`release`]), as the F23 probe's do.
++//! - Judged after the round ([`judge`]): a write is TOLD if tells after it and before the next drain (a submission)
++//!   cover its bytes, or tells before it of the kinds that come before bytes (an allocation, an entry tell, a tell at
++//!   the write) within the ledger's hold; LATE if only tells after the next drain do; PARTLY if some of its bytes are
++//!   covered; UNTOLD else. Our own writes' tells (`SRC_OURS`) never tell a title write.
++//! - `VICTORY_WRITER_CENSUS_OFF_HOOKS=1`: the hooks that exist but are off (`VICTORY_TOLD_CACHED_WRITERS` bits 1, 2,
++//!   4, `VICTORY_TOLD_DYN_VERTS`, `VICTORY_TOLD_POOL_WRITERS` bit 1) are put in, telling the census only (no consumer
++//!   sees them): a write only they cover is "would be told by <switch>".
++//! - Lines `writer census ...` every `VICTORY_WRITER_CENSUS_LINE_S` seconds (default 30), cumulative from the start:
++//!   per class the sampling (parts armed, part-frames, against the bytes the refreshes ask), the outcome, then the
++//!   writer sites (`fault-sites/tools/wh/census.py` makes the table).
++//!
++//! Classes (`VICTORY_WRITER_CENSUS=all` or a comma list): views, tex, cached, holes, de, pool, below, other.
++//! Cost while on: the handler's two exceptions and two protection changes a store (~10-20 us), at most
++//! pages x traps a round; the line says the handler's time a second. Off: one relaxed load at each hook point.
++
++use std::cell::{Cell, UnsafeCell};
++use std::collections::HashMap;
++use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering::{Acquire, Relaxed, Release}};
++use std::sync::{Mutex, OnceLock};
++
++/// Classes of card-visible title memory the census can arm.
++pub(crate) const C_VIEWS: usize = 0;
++pub(crate) const C_TEX: usize = 1;
++pub(crate) const C_CACHED: usize = 2;
++pub(crate) const C_HOLES: usize = 3;
++pub(crate) const C_DE: usize = 4;
++pub(crate) const C_POOL: usize = 5;
++pub(crate) const C_BELOW: usize = 6;
++pub(crate) const C_OTHER: usize = 7;
++/// The streaming views' parts whose 4 KiB slot H-V1 classes PHYSICAL (GPU data of a resource): offered apart from the
++/// rest of the views, so that the rounds give them their own share (NM1's verify found untold changes there).
++pub(crate) const C_VIEWS_PHYS: usize = 8;
++/// Parts named by address (`VICTORY_WRITER_CENSUS_AT=<hex>,<hex>,...`): armed in every round.
++pub(crate) const C_AT: usize = 9;
++const NCLASS: usize = 10;
++const KEYS: [&str; NCLASS] = ["views", "tex", "cached", "holes", "de", "pool", "below", "other", "viewsphys", "at"];
++const NAMES: [&str; NCLASS] = [
++    "streaming views (buffer copies; virtual or unclassed slots)",
++    "textures",
++    "cached GPU memory",
++    "D/E holes",
++    "D/E (told)",
++    "pool C",
++    "32 MiB below the pool",
++    "elsewhere",
++    "streaming views, PHYSICAL slots (H-V1)",
++    "parts named by address",
++];
++
++/// Tell kinds, as the hook points give them ([`told`]).
++pub(crate) const T_OURS: u8 = 1;
++/// A hooked writer told after its bytes (or at them), through the told classes (`told::tell`).
++pub(crate) const T_HOOK: u8 = 2;
++/// Told before its bytes: a block handed out, an entry hook (`SRC_HANDOUT`, `SRC_HOOK_BEFORE`).
++pub(crate) const T_BEFORE: u8 = 3;
++/// The ledger's (`ledger::told_src`): an allocation, a tell at the write, a tell after the bytes.
++pub(crate) const T_ALLOC: u8 = 4;
++pub(crate) const T_AT: u8 = 5;
++pub(crate) const T_AFTER: u8 = 6;
++/// The pool's blocks told at their list's submission; a submission's re-bind / open-block publication; aged out.
++pub(crate) const T_SUBMIT: u8 = 7;
++pub(crate) const T_REBIND: u8 = 8;
++pub(crate) const T_AGED: u8 = 9;
++/// (`VICTORY_WRITER_CENSUS_OFF_HOOKS=1`) The census-only tells of the hooks that are off.
++pub(crate) const T_OFF_RECORD: u8 = 16;
++pub(crate) const T_OFF_POOLRESET: u8 = 17;
++pub(crate) const T_OFF_TABLE: u8 = 18;
++pub(crate) const T_OFF_DYN: u8 = 19;
++pub(crate) const T_OFF_CORE3: u8 = 20;
++/// (whook-4) Not a tell: a refresh read these bytes for a host copy (a binding a submission reads), recorded beside the
++/// tells; a write no refresh read in its round was not read by the card through our copies in that round.
++pub(crate) const T_READ: u8 = 30;
++
++fn tag_name(tag: u8, src: u8) -> String {
++    let base = match tag {
++        T_OURS => "ours",
++        T_HOOK => "hook after",
++        T_BEFORE => "hook before",
++        T_ALLOC => "allocation",
++        T_AT => "at the write",
++        T_AFTER => "after the bytes",
++        T_SUBMIT => "submit tell",
++        T_REBIND => "re-bind/open publish",
++        T_AGED => "aged out",
++        T_OFF_RECORD => "OFF TOLD_CACHED_WRITERS bit 1 (0x144fe7080)",
++        T_OFF_POOLRESET => "OFF TOLD_CACHED_WRITERS bit 2 (0x140e81c80)",
++        T_OFF_TABLE => "OFF TOLD_CACHED_WRITERS bit 4 (0x1401aa7f0)",
++        T_OFF_DYN => "OFF TOLD_DYN_VERTS (0x14517a290)",
++        T_OFF_CORE3 => "OFF TOLD_POOL_WRITERS bit 1 (0x144d9f450)",
++        _ => "?",
++    };
++    if matches!(tag, T_ALLOC | T_AT | T_AFTER) {
++        let s = ["other", "flush", "ring", "copy", "index", "list", "slot", "slot A"].get(src as usize).copied().unwrap_or("?");
++        format!("{base} ({s})")
++    } else {
++        base.to_string()
++    }
++}
++
++/// Tells of these kinds may come before the bytes they tell.
++fn before_kind(tag: u8) -> bool {
++    matches!(tag, T_BEFORE | T_ALLOC | T_AT | T_OFF_RECORD | T_OFF_POOLRESET | T_OFF_TABLE | T_OFF_DYN | T_OFF_CORE3)
++}
++
++fn off_hook(tag: u8) -> bool {
++    tag >= T_OFF_RECORD
++}
++
++/// The streaming views: the CPU view and the GPU view (a page mapped for both shows at both, this far apart).
++const VIEW_CPU: usize = 0x1_0000_0000;
++const VIEW_GPU: usize = 0x7_0000_0000;
++const VIEW_END: usize = 0xd_0000_0000;
++const VIEW_DELTA: usize = VIEW_GPU - VIEW_CPU;
++
++/// The other view's address of `at` (0 outside the views). Only a views' or a texture's part is armed and listened
++/// to at both (other memory in that address range, a heap's, has no twin).
++#[inline]
++fn twin_of(at: usize) -> usize {
++    if (VIEW_CPU..VIEW_GPU).contains(&at) {
++        at + VIEW_DELTA
++    } else if (VIEW_GPU..VIEW_END).contains(&at) {
++        at - VIEW_DELTA
++    } else {
++        0
++    }
++}
++
++/// Whether `[at, at + 4 KiB)` is committed read-write memory now (a twin worth arming).
++fn committed(at: usize) -> bool {
++    use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEMORY_BASIC_INFORMATION, PAGE_READWRITE, VirtualQuery};
++    // SAFETY: plain data filled in by the query.
++    let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
++    // SAFETY: a valid out pointer of the right size.
++    let n = unsafe { VirtualQuery(at as *const _, &mut info, size_of_val(&info)) };
++    n != 0 && info.State == MEM_COMMIT && info.Protect & 0xff == PAGE_READWRITE
++}
++
++const PART: usize = 4096;
++/// Drains listened to before the parts are armed (the ledger's hold is 3) and after they are given back.
++const LISTEN_DRAINS: u64 = 4;
++const SETTLE_DRAINS: u64 = 2;
++/// The hold within which a tell before the bytes counts.
++const HOLD: u64 = 3;
++
++struct Config {
++    classes: u32,
++    at: Vec<usize>,
++    pages: usize,
++    period_ms: u64,
++    frames: u64,
++    traps: u32,
++    off_hooks: bool,
++    line_s: u64,
++    top: usize,
++}
++
++fn number(name: &str, default: u64) -> u64 {
++    std::env::var(name).ok().and_then(|v| v.trim().parse().ok()).unwrap_or(default)
++}
++
++fn config() -> Option<&'static Config> {
++    static C: OnceLock<Option<Config>> = OnceLock::new();
++    C.get_or_init(|| {
++        let v = std::env::var("VICTORY_WRITER_CENSUS").ok()?;
++        let v = v.trim().to_ascii_lowercase();
++        if v.is_empty() || v == "0" {
++            return None;
++        }
++        let mut classes = 0u32;
++        for k in v.split(',') {
++            let k = k.trim();
++            if k == "all" || k == "1" {
++                classes = (1 << NCLASS) - 1;
++            } else if k == "views" {
++                // Both shares of the views.
++                classes |= 1 << C_VIEWS | 1 << C_VIEWS_PHYS;
++            } else if let Some(i) = KEYS.iter().position(|&n| n == k) {
++                classes |= 1 << i;
++            } else {
++                tracing::warn!(class = k, "writer census (VICTORY_WRITER_CENSUS): no such class (views, tex, cached, holes, de, pool, below, other, all)");
++            }
++        }
++        let at: Vec<usize> = std::env::var("VICTORY_WRITER_CENSUS_AT")
++            .unwrap_or_default()
++            .split(',')
++            .filter_map(|x| usize::from_str_radix(x.trim().trim_start_matches("0x"), 16).ok())
++            .filter(|&a| a != 0)
++            .map(|a| a & !(PART - 1))
++            .take(32)
++            .collect();
++        if !at.is_empty() {
++            classes |= 1 << C_AT;
++        } else {
++            classes &= !(1 << C_AT);
++        }
++        if classes == 0 {
++            return None;
++        }
++        let c = Config {
++            classes,
++            at,
++            pages: number("VICTORY_WRITER_CENSUS_PAGES", 24).clamp(1, (MOST / 2) as u64) as usize,
++            period_ms: number("VICTORY_WRITER_CENSUS_PERIOD_MS", 500).max(50),
++            frames: number("VICTORY_WRITER_CENSUS_FRAMES", 1).clamp(1, 30),
++            traps: number("VICTORY_WRITER_CENSUS_TRAPS", 32).clamp(1, 4096) as u32,
++            off_hooks: std::env::var("VICTORY_WRITER_CENSUS_OFF_HOOKS").is_ok_and(|v| v.trim() == "1"),
++            line_s: number("VICTORY_WRITER_CENSUS_LINE_S", 30).max(5),
++            top: number("VICTORY_WRITER_CENSUS_TOP", 16).max(1) as usize,
++        };
++        let names: Vec<&str> = (0..NCLASS).filter(|&i| c.classes >> i & 1 != 0).map(|i| KEYS[i]).collect();
++        tracing::info!(
++            classes = names.join(","),
++            pages = c.pages,
++            period_ms = c.period_ms,
++            frames = c.frames,
++            traps = c.traps,
++            off_hooks = c.off_hooks,
++            "writer census (VICTORY_WRITER_CENSUS, WH1): on; a census run, not a timing run: sampled 4 KiB parts of the refreshed \
++             memory are made read-only for a frame, every title store into them is stepped and judged told or not; lines \
++             \"writer census\" every VICTORY_WRITER_CENSUS_LINE_S s"
++        );
++        Some(c)
++    })
++    .as_ref()
++}
++
++/// Whether the census is asked for at all.
++#[inline]
++pub(crate) fn on() -> bool {
++    static ON: OnceLock<bool> = OnceLock::new();
++    *ON.get_or_init(|| config().is_some())
++}
++
++/// (`VICTORY_WRITER_CENSUS_OFF_HOOKS=1`) Whether the off hooks are put in for the census alone.
++pub(crate) fn off_hooks() -> bool {
++    config().is_some_and(|c| c.off_hooks)
++}
++
++fn wanted(class: usize) -> bool {
++    config().is_some_and(|c| c.classes >> class & 1 != 0)
++}
++
++// ---- Candidates.
++
++#[derive(Clone, Copy)]
++struct Cand {
++    /// The part, as the refresh named it.
++    part: usize,
++    /// The refreshed range it came from, clipped to the part.
++    lo: usize,
++    hi: usize,
++}
++
++const RESERVOIR: usize = 32;
++static CANDS: Mutex<[Vec<Cand>; NCLASS]> = Mutex::new([const { Vec::new() }; NCLASS]);
++/// Per class since the start: refresh parts offered, their bytes; those since the last round (the reservoir's count).
++static SEEN: [AtomicU64; NCLASS] = [const { AtomicU64::new(0) }; NCLASS];
++static SEEN_BYTES: [AtomicU64; NCLASS] = [const { AtomicU64::new(0) }; NCLASS];
++static SEEN_ROUND: [AtomicU64; NCLASS] = [const { AtomicU64::new(0) }; NCLASS];
++
++fn mix(mut x: u64) -> u64 {
++    x ^= x >> 33;
++    x = x.wrapping_mul(0xff51_afd7_ed55_8ccd);
++    x ^= x >> 33;
++    x = x.wrapping_mul(0xc4ce_b9fe_1a85_ec53);
++    x ^ (x >> 33)
++}
++
++/// The part of `[a, b)` to offer, by `n` (a pseudo-random part of the range).
++fn pick_part(a: usize, b: usize, n: u64) -> usize {
++    let first = a / PART;
++    let last = (b - 1) / PART;
++    (first + (mix(n) % (last - first + 1) as u64) as usize) * PART
++}
++
++fn offer(class: usize, a: usize, b: usize) {
++    if b <= a || !(wanted(class) || class == C_VIEWS && wanted(C_VIEWS_PHYS)) {
++        return;
++    }
++    start();
++    // The views: a few tries for a part in a PHYSICAL slot (they are few in the 4 MiB windows); such a part goes to its
++    // own share.
++    let (class, part) = if class == C_VIEWS {
++        let n0 = SEEN_ROUND[C_VIEWS].load(Relaxed);
++        let mut pick = (C_VIEWS, pick_part(a, b, n0 ^ (a as u64).rotate_left(17)));
++        if wanted(C_VIEWS_PHYS) {
++            for k in 0..8u64 {
++                let p = pick_part(a, b, (n0 ^ (a as u64).rotate_left(17)).wrapping_add(k.wrapping_mul(0x9e37_79b9_7f4a_7c15)));
++                if crate::ledger::census_slot_class(p) == 2 {
++                    pick = (C_VIEWS_PHYS, p);
++                    break;
++                }
++            }
++        }
++        if !wanted(pick.0) {
++            return;
++        }
++        pick
++    } else {
++        (class, pick_part(a, b, SEEN_ROUND[class].load(Relaxed) ^ (a as u64).rotate_left(17)))
++    };
++    SEEN[class].fetch_add(1, Relaxed);
++    SEEN_BYTES[class].fetch_add((b - a) as u64, Relaxed);
++    let n = SEEN_ROUND[class].fetch_add(1, Relaxed);
++    let c = Cand { part, lo: a.max(part), hi: b.min(part + PART) };
++    let Ok(mut cands) = CANDS.try_lock() else { return };
++    let r = &mut cands[class];
++    if r.len() < RESERVOIR {
++        if !r.iter().any(|x| x.part == part) {
++            r.push(c);
++        }
++    } else {
++        let j = (mix(n.wrapping_mul(0x9e37_79b9)) % (n + 1)) as usize;
++        if j < RESERVOIR && !r.iter().any(|x| x.part == part) {
++            r[j] = c;
++        }
++    }
++}
++
++/// (`refclass::part`, every refresh part of a buffer copy) `[a, b)` was refreshed.
++#[inline]
++pub(crate) fn buffer_part(a: usize, b: usize) {
++    if !on() {
++        return;
++    }
++    // (whook-4) What the refreshes read over the listened parts, every class.
++    told(a, b.saturating_sub(a), T_READ, 0);
++    let class = match crate::refclass::class_of(a) {
++        crate::refclass::VIEWS => C_VIEWS,
++        crate::refclass::CACHED => C_CACHED,
++        crate::refclass::HOLES => C_HOLES,
++        crate::refclass::DE => C_DE,
++        crate::refclass::POOL => C_POOL,
++        crate::refclass::BELOW => C_BELOW,
++        crate::refclass::OTHER => C_OTHER,
++        _ => return,
++    };
++    offer(class, a, b);
++}
++
++/// (`texture::Staging::refresh`) A texture's title memory `[at, at + len)` is refreshed.
++#[inline]
++pub(crate) fn texture_part(at: usize, len: usize) {
++    if !on() || len == 0 {
++        return;
++    }
++    told(at, len, T_READ, 1);
++    if crate::wcinplace::mode() == 1 && crate::wcinplace::contains(at, 1) {
++        return;
++    }
++    offer(C_TEX, at, at + len);
++}
++
++// ---- What is listened to and armed (lock-free for the handler and the tells).
++
++const MOST: usize = 256;
++/// The round's parts listened to (CPU side, sorted), their number, and whether any is.
++static LISTEN_AT: [AtomicUsize; MOST] = [const { AtomicUsize::new(0) }; MOST];
++/// Whether a listened part is one of a twin pair (a views' or a texture's part armed at both addresses).
++static LISTEN_TW: [AtomicBool; MOST] = [const { AtomicBool::new(false) }; MOST];
++static LISTEN_N: AtomicUsize = AtomicUsize::new(0);
++static LISTENING: AtomicBool = AtomicBool::new(false);
++
++/// The armed parts (their own addresses, either view; sorted), their number.
++static ARMED_AT: [AtomicUsize; MOST] = [const { AtomicUsize::new(0) }; MOST];
++static ARMED_N: AtomicUsize = AtomicUsize::new(0);
++/// Per armed part: its state ([`S_DEAD`], [`S_RO`], [`S_OPEN`]), its protection before, its traps this round, the
++/// target it belongs to, and a spin lock over its changes.
++static STATE: [AtomicU8; MOST] = [const { AtomicU8::new(0) }; MOST];
++static OLD: [AtomicU32; MOST] = [const { AtomicU32::new(0) }; MOST];
++static TRAPS: [AtomicU32; MOST] = [const { AtomicU32::new(0) }; MOST];
++static TARGET: [AtomicU32; MOST] = [const { AtomicU32::new(0) }; MOST];
++static SPIN: [AtomicBool; MOST] = [const { AtomicBool::new(false) }; MOST];
++const S_DEAD: u8 = 0;
++const S_RO: u8 = 1;
++const S_OPEN: u8 = 2;
++/// Whether a part may be made read-only again after its step (off while the round gives its parts back).
++static REARM_OK: AtomicBool = AtomicBool::new(false);
++/// Whether the handler has anything to look at (parts armed or steps pending).
++static ACTIVE: AtomicBool = AtomicBool::new(false);
++static ROUND: AtomicU64 = AtomicU64::new(0);
++static TRAP_CAP: AtomicU32 = AtomicU32::new(32);
++
++struct Spin(usize);
++impl Spin {
++    fn take(i: usize) -> Spin {
++        while SPIN[i].compare_exchange_weak(false, true, Acquire, Relaxed).is_err() {
++            std::hint::spin_loop();
++        }
++        Spin(i)
++    }
++}
++impl Drop for Spin {
++    fn drop(&mut self) {
++        SPIN[self.0].store(false, Release);
++    }
++}
++
++fn find(list: &[AtomicUsize], n: usize, part: usize) -> Option<usize> {
++    let (mut lo, mut hi) = (0, n.min(list.len()));
++    while lo < hi {
++        let mid = (lo + hi) / 2;
++        let v = list[mid].load(Relaxed);
++        if v == part {
++            return Some(mid);
++        }
++        if v < part { lo = mid + 1 } else { hi = mid }
++    }
++    None
++}
++
++/// The first listened part at or after `at` (its index), for a range test.
++fn first_at_or_after(n: usize, at: usize) -> usize {
++    let (mut lo, mut hi) = (0, n.min(MOST));
++    while lo < hi {
++        let mid = (lo + hi) / 2;
++        if LISTEN_AT[mid].load(Relaxed) < at { lo = mid + 1 } else { hi = mid }
++    }
++    lo
++}
++
++// ---- Records.
++
++/// Order of writes and tells (one number for both).
++static SEQ: AtomicU64 = AtomicU64::new(1);
++
++const RCAP: usize = 1 << 15;
++/// Writes: rip, three return addresses, the fault's address, the store's place and size (0: not decoded), the
++/// bytes changed (count | lowest offset << 16 | highest offset << 32 | flags << 48), the order number, the drain
++/// number | the armed index << 32 | the round's low bits << 48.
++static RECS: [[AtomicU64; 10]; RCAP] = [const { [const { AtomicU64::new(0) }; 10] }; RCAP];
++static REC_N: AtomicUsize = AtomicUsize::new(0);
++const F_STEPPED: u64 = 1;
++const F_GUARDED: u64 = 2;
++const F_SATURATED: u64 = 4;
++
++const TCAP: usize = 1 << 15;
++/// Tells: CPU-side address, length | kind << 48 | producer << 56, the drain number, the order number.
++static TELLS: [[AtomicU64; 4]; TCAP] = [const { [const { AtomicU64::new(0) }; 4] }; TCAP];
++static TELL_N: AtomicUsize = AtomicUsize::new(0);
++
++/// Counters since the start: records lost (full), tells lost, parts released for a kernel write or a change of
++/// mapping, saturated parts, faults on parts the guards held, the handler's ns (faults and steps), faults, steps.
++static N: [AtomicU64; 10] = [const { AtomicU64::new(0) }; 10];
++const N_REC_LOST: usize = 0;
++const N_TELL_LOST: usize = 1;
++const N_RELEASED: usize = 2;
++const N_SATURATED: usize = 3;
++const N_GUARDED: usize = 4;
++const N_HANDLER_NS: usize = 5;
++const N_FAULTS: usize = 6;
++const N_STEPS: usize = 7;
++/// (whook-3) Faults of a thread whose store came while another thread's step had the part open (made again), and
++/// parts found still read-only by our hand after they were given back (opened: by the handler or the round's sweep).
++const N_RACED: usize = 8;
++const N_LEFTOVER: usize = 9;
++
++fn drain_no() -> u64 {
++    crate::ledger::drain_no()
++}
++
++/// A tell: `[at, at + len)` told by `tag` (producer `src` for the ledger's). Called by every producer that tells the
++/// classes the census arms ([`T_OURS`] and the rest); records it only while a round listens to its bytes.
++#[inline]
++pub(crate) fn told(at: usize, len: usize, tag: u8, src: u8) {
++    if !LISTENING.load(Relaxed) || len == 0 {
++        return;
++    }
++    told_slow(at, len, tag, src);
++}
++
++#[cold]
++fn told_slow(at: usize, len: usize, tag: u8, src: u8) {
++    let n = LISTEN_N.load(Acquire);
++    // A views page's tell names one of its two addresses: it is recorded at each that a round listens to (a part
++    // listened to at its twin is a views' or a texture's, armed at both).
++    for (k, a) in [at, twin_of(at)].into_iter().enumerate() {
++        if a == 0 {
++            continue;
++        }
++        let b = a.saturating_add(len);
++        let mut i = first_at_or_after(n, a & !(PART - 1));
++        // At its twin only a part armed at both counts (other memory in the views' address range has no twin).
++        while i < n && LISTEN_AT[i].load(Relaxed) < b {
++            if k == 0 || LISTEN_TW[i].load(Relaxed) {
++                record_tell(a, len, tag, src);
++                break;
++            }
++            i += 1;
++        }
++    }
++}
++
++fn record_tell(a: usize, len: usize, tag: u8, src: u8) {
++    let k = TELL_N.fetch_add(1, Relaxed);
++    if k >= TCAP {
++        N[N_TELL_LOST].fetch_add(1, Relaxed);
++        return;
++    }
++    let t = &TELLS[k];
++    t[0].store(a as u64, Relaxed);
++    t[1].store((len.min(0xffff_ffff_ffff) as u64) | u64::from(tag) << 48 | u64::from(src) << 56, Relaxed);
++    t[2].store(drain_no(), Relaxed);
++    t[3].store(SEQ.fetch_add(1, Relaxed), Release);
++}
++
++// ---- The handler.
++
++thread_local! {
++    /// The part this thread is to make read-only again at its next single step: (armed index + 1, record, round).
++    static PENDING: Cell<(usize, usize, u64)> = const { Cell::new((0, 0, 0)) };
++    /// The part's bytes before the store, and after it.
++    static KEPT: UnsafeCell<[u8; PART]> = const { UnsafeCell::new([0; PART]) };
++    static NOW: UnsafeCell<[u8; PART]> = const { UnsafeCell::new([0; PART]) };
++}
++
++const STATUS_SINGLE_STEP: i32 = 0x8000_0004_u32 as i32;
++const ACCESS_VIOLATION: i32 = 0xc000_0005_u32 as i32;
++
++/// The CONTEXT at the 16-byte alignment the unwind functions need.
++#[repr(C, align(16))]
++struct Aligned16(windows_sys::Win32::System::Diagnostics::Debug::CONTEXT);
++
++fn read_only(old: u32) -> u32 {
++    use windows_sys::Win32::System::Memory::PAGE_READONLY;
++    (old & !0xff) | PAGE_READONLY
++}
++
++fn protect(part: usize, p: u32) -> bool {
++    use windows_sys::Win32::System::Memory::VirtualProtect;
++    let mut old = 0;
++    // SAFETY: a 4 KiB part of title memory the census armed; only its protection changes.
++    unsafe { VirtualProtect(part as *const _, PART, p, &mut old) != 0 }
++}
++
++/// (`watch`'s vectored handler, first) A write into an armed part, or the single step after one. Returns whether
++/// the exception was the census's (the thread goes on).
++///
++/// # Safety
++/// `info` is the exception being dispatched.
++pub(crate) unsafe fn fault(info: *mut windows_sys::Win32::System::Diagnostics::Debug::EXCEPTION_POINTERS) -> bool {
++    // SAFETY: the caller's.
++    let (r, context) = unsafe { (&*(*info).ExceptionRecord, (*info).ContextRecord) };
++    // A step this thread asked for is taken whatever the round does now (a thread may run its stepped instruction
++    // long after the round that armed the part: its trap must never reach the crash reporter).
++    if r.ExceptionCode != STATUS_SINGLE_STEP && !ACTIVE.load(Acquire) {
++        return false;
++    }
++    let began = std::time::Instant::now();
++    let done = if r.ExceptionCode == STATUS_SINGLE_STEP {
++        // SAFETY: the context of the exception being dispatched.
++        stepped(unsafe { &mut *context })
++    } else if r.ExceptionCode == ACCESS_VIOLATION && r.NumberParameters >= 2 && r.ExceptionInformation[0] == 1 {
++        // SAFETY: as above.
++        written(r.ExceptionInformation[1], unsafe { &mut *context })
++    } else {
++        false
++    };
++    if done {
++        N[N_HANDLER_NS].fetch_add(began.elapsed().as_nanos() as u64, Relaxed);
++    }
++    done
++}
++
++fn written(at: usize, context: &mut windows_sys::Win32::System::Diagnostics::Debug::CONTEXT) -> bool {
++    let part = at & !(PART - 1);
++    let n = ARMED_N.load(Acquire);
++    let Some(i) = find(&ARMED_AT, n, part) else { return false };
++    let spin = Spin::take(i);
++    let state = STATE[i].load(Relaxed);
++    if state == S_OPEN {
++        // (whook-1's crash in wh-census0: two threads' `lock inc` on one refcount.) Another thread's store opened the
++        // part and is being stepped; this fault came before that opening: the part is writable now (made so under
++        // this lock), so the store is made again. Never handed on: by the time another handler looked, that step
++        // could have made the part read-only again, with nothing to open it.
++        N[N_RACED].fetch_add(1, Relaxed);
++        return true;
++    }
++    if state != S_RO {
++        // Given back. If it is still read-only by our hand and the guards do not hold its block (a give-back that left
++        // it so), it is opened here: no write may ever fail on a part of ours.
++        drop(spin);
++        return leftover(part, i);
++    }
++    if crate::watch::guarded_block(at / crate::watch::PAGE) {
++        // The guards took the block meanwhile: theirs. Counted; the part is the census's no more.
++        STATE[i].store(S_DEAD, Relaxed);
++        drop(spin);
++        N[N_GUARDED].fetch_add(1, Relaxed);
++        return false;
++    }
++    // The bytes before the store (the part is read-only, so readable).
++    let kept_ok = KEPT.with(|k| {
++        // SAFETY: this thread's buffer; the part read through the safe copy (a part gone meanwhile fails it).
++        unsafe { crate::safecopy::copy((*k.get()).as_mut_ptr(), part as *const u8, PART) }
++    });
++    if !protect(part, OLD[i].load(Relaxed)) {
++        // (Gone meanwhile: a change of mapping not told first.) The part is the census's no more.
++        STATE[i].store(S_DEAD, Relaxed);
++        return false;
++    }
++    STATE[i].store(S_OPEN, Relaxed);
++    let traps = TRAPS[i].fetch_add(1, Relaxed);
++    let step = kept_ok && REARM_OK.load(Acquire) && traps < TRAP_CAP.load(Relaxed);
++    drop(spin);
++    N[N_FAULTS].fetch_add(1, Relaxed);
++    // Who: the instruction and three callers.
++    let mut frames = [0u64; 4];
++    // SAFETY: the context the system passes, copied; the unwind reads only this thread's stack within its limits.
++    unsafe {
++        use windows_sys::Win32::System::Diagnostics::Debug::{RtlLookupFunctionEntry, RtlVirtualUnwind, UNW_FLAG_NHANDLER};
++        use windows_sys::Win32::System::Threading::GetCurrentThreadStackLimits;
++        let mut c = Aligned16(*context);
++        let (mut low, mut high) = (0usize, 0usize);
++        GetCurrentThreadStackLimits(&mut low, &mut high);
++        frames[0] = c.0.Rip;
++        for f in frames.iter_mut().skip(1) {
++            let rsp = c.0.Rsp as usize;
++            if rsp < low || rsp + 8 > high {
++                break;
++            }
++            let mut image = 0;
++            let entry = RtlLookupFunctionEntry(c.0.Rip, &mut image, std::ptr::null_mut());
++            if entry.is_null() {
++                c.0.Rip = (rsp as *const u64).read();
++                c.0.Rsp += 8;
++            } else {
++                let (mut data, mut frame) = (std::ptr::null_mut(), 0);
++                RtlVirtualUnwind(UNW_FLAG_NHANDLER, image, c.0.Rip, entry, &mut c.0, &mut data, &mut frame, std::ptr::null_mut());
++            }
++            if c.0.Rip == 0 {
++                break;
++            }
++            *f = c.0.Rip;
++        }
++    }
++    let span = crate::titlewrite::store_span(context);
++    let k = REC_N.fetch_add(1, Relaxed);
++    let round = ROUND.load(Relaxed);
++    if k < RCAP {
++        let rec = &RECS[k];
++        for (j, &f) in frames.iter().enumerate() {
++            rec[j].store(f, Relaxed);
++        }
++        rec[4].store(at as u64, Relaxed);
++        let (sa, ss) = span.unwrap_or((0, 0));
++        rec[5].store(sa as u64, Relaxed);
++        rec[6].store(ss as u64, Relaxed);
++        let flags = if step { 0 } else if traps >= TRAP_CAP.load(Relaxed) { F_SATURATED } else { 0 };
++        rec[7].store(flags << 48, Relaxed);
++        rec[8].store(SEQ.fetch_add(1, Relaxed), Relaxed);
++        rec[9].store(drain_no() & 0xffff_ffff | (i as u64) << 32 | (round & 0xffff) << 48, Release);
++    } else {
++        N[N_REC_LOST].fetch_add(1, Relaxed);
++    }
++    if traps == TRAP_CAP.load(Relaxed) {
++        N[N_SATURATED].fetch_add(1, Relaxed);
++    }
++    if step {
++        PENDING.with(|p| p.set((i + 1, if k < RCAP { k } else { usize::MAX }, round)));
++        context.EFlags |= 0x100;
++    }
++    true
++}
++
++/// The protection of the 4 KiB page at `part` now (0: not committed or not known).
++fn protection_now(part: usize) -> u32 {
++    use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEMORY_BASIC_INFORMATION, VirtualQuery};
++    // SAFETY: plain data filled in by the query.
++    let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
++    // SAFETY: a valid out pointer of the right size.
++    let n = unsafe { VirtualQuery(part as *const _, &mut info, size_of_val(&info)) };
++    if n == 0 || info.State != MEM_COMMIT { 0 } else { info.Protect }
++}
++
++/// A part of the table no longer read-only by the census's book, but still by its hand (the guards do not hold its
++/// block): opened as it was before the census armed it. Whether it was.
++fn leftover(part: usize, i: usize) -> bool {
++    let old = OLD[i].load(Relaxed);
++    if old == 0 || crate::watch::guarded_block(part / crate::watch::PAGE) || protection_now(part) != read_only(old) {
++        return false;
++    }
++    let done = protect(part, old);
++    if done {
++        N[N_LEFTOVER].fetch_add(1, Relaxed);
++    }
++    done
++}
++
++fn stepped(context: &mut windows_sys::Win32::System::Diagnostics::Debug::CONTEXT) -> bool {
++    let (i1, k, round) = PENDING.with(|p| p.replace((0, 0, 0)));
++    if i1 == 0 {
++        return false;
++    }
++    context.EFlags &= !0x100;
++    N[N_STEPS].fetch_add(1, Relaxed);
++    let i = i1 - 1;
++    let spin = Spin::take(i);
++    if ROUND.load(Relaxed) != round || STATE[i].load(Relaxed) != S_OPEN {
++        return true;
++    }
++    let part = ARMED_AT[i].load(Relaxed);
++    // SAFETY: this thread's buffer; the part read through the safe copy.
++    let read = NOW.with(|n| unsafe { crate::safecopy::copy((*n.get()).as_mut_ptr(), part as *const u8, PART) });
++    if read && k < RCAP {
++        let (mut count, mut lo, mut hi) = (0u64, u64::MAX, 0u64);
++        KEPT.with(|kept| {
++            // SAFETY: this thread's buffers, filled at the fault and just now.
++            let (kept, now) = unsafe { (&*kept.get(), &*NOW.with(|n| n.get().cast_const())) };
++            for (j, (a, b)) in kept.iter().zip(now.iter()).enumerate() {
++                if a != b {
++                    count += 1;
++                    lo = lo.min(j as u64);
++                    hi = j as u64;
++                }
++            }
++        });
++        let lo = if count == 0 { 0 } else { lo };
++        RECS[k][7].store(count | lo << 16 | hi << 32 | F_STEPPED << 48, Release);
++    }
++    if REARM_OK.load(Acquire) && protect(part, read_only(OLD[i].load(Relaxed))) {
++        STATE[i].store(S_RO, Relaxed);
++    }
++    drop(spin);
++    true
++}
++
++/// (The kernel is about to write for the title, a change of mapping, a free) The armed parts under `[at, at + len)`
++/// are given back first, for the round.
++pub(crate) fn release(at: usize, len: usize) {
++    if !ACTIVE.load(Acquire) || len == 0 {
++        return;
++    }
++    let n = ARMED_N.load(Acquire);
++    let (a, b) = (at & !(PART - 1), at.saturating_add(len));
++    for i in 0..n.min(MOST) {
++        let part = ARMED_AT[i].load(Relaxed);
++        if part < a || part >= b {
++            continue;
++        }
++        let _spin = Spin::take(i);
++        match STATE[i].swap(S_DEAD, Relaxed) {
++            S_RO => {
++                protect(part, OLD[i].load(Relaxed));
++                N[N_RELEASED].fetch_add(1, Relaxed);
++            }
++            S_OPEN => {
++                N[N_RELEASED].fetch_add(1, Relaxed);
++            }
++            _ => {}
++        }
++    }
++}
++
++// ---- The rounds.
++
++fn start() {
++    static STARTED: std::sync::Once = std::sync::Once::new();
++    STARTED.call_once(|| {
++        let Some(c) = config() else { return };
++        TRAP_CAP.store(c.traps, Relaxed);
++        // The handler that takes the faults (installed with the safe copies, by default).
++        crate::watch::install();
++        if let Err(e) = std::thread::Builder::new().name("victory-wcensus".into()).spawn(rounds) {
++            tracing::warn!(%e, "writer census: its thread could not be started: off");
++        }
++    });
++}
++
++/// A target of a round: its part and refreshed range, its class, and its twin (the other view's address of a views'
++/// or a texture's part that is mapped there too; 0: none).
++#[derive(Clone, Copy)]
++struct Target {
++    cand: Cand,
++    class: usize,
++    twin: usize,
++}
++
++fn wait_until(mut f: impl FnMut() -> bool, ms: u64) {
++    let began = std::time::Instant::now();
++    while !f() && began.elapsed() < std::time::Duration::from_millis(ms) {
++        std::thread::sleep(std::time::Duration::from_millis(1));
++    }
++}
++
++/// Per writer site and class, since the start.
++#[derive(Default, Clone)]
++struct Site {
++    r3: u64,
++    writes: u64,
++    changed: u64,
++    same: u64,
++    not_stepped: u64,
++    bytes: u64,
++    bytes_changed: u64,
++    told: u64,
++    partly: u64,
++    late: u64,
++    untold: u64,
++    untold_changed: u64,
++    untold_bytes: u64,
++    would: HashMap<u8, u64>,
++    /// (whook-4) Of the writes not told in time: untold ones a hook that is off would tell; writes a refresh read in
++    /// their round, and of them untold.
++    would_untold: u64,
++    read: u64,
++    untold_read: u64,
++    untold_read_bytes: u64,
++    by: HashMap<(u8, u8), u64>,
++    slots: [u64; 3],
++    inside: u64,
++    sample: usize,
++}
++
++/// Per class, since the start: rounds it had parts in, parts armed, part-frames armed, writes by the title, by us,
++/// by others.
++#[derive(Default, Clone, Copy)]
++struct ClassN {
++    rounds: u64,
++    armed: u64,
++    part_frames: u64,
++    title: u64,
++    ours: u64,
++    other: u64,
++}
++
++struct Book {
++    sites: HashMap<(usize, u64, u64, u64), Site>,
++    classes: [ClassN; NCLASS],
++    rounds: u64,
++    frames0: u64,
++    began: std::time::Instant,
++}
++
++fn rounds() {
++    let Some(c) = config() else { return };
++    let mut book = Book { sites: HashMap::new(), classes: [ClassN::default(); NCLASS], rounds: 0, frames0: crate::frame::current(), began: std::time::Instant::now() };
++    let mut last_line = std::time::Instant::now();
++    let mut turn = 0usize;
++    loop {
++        std::thread::sleep(std::time::Duration::from_millis(c.period_ms));
++        // The round's targets: a quota a class, in turns.
++        let cands = std::mem::replace(&mut *CANDS.lock().unwrap_or_else(|e| e.into_inner()), [const { Vec::new() }; NCLASS]);
++        for s in &SEEN_ROUND {
++            s.store(0, Relaxed);
++        }
++        let classes: Vec<usize> = (0..NCLASS).filter(|&k| !cands[k].is_empty()).collect();
++        if classes.is_empty() && c.at.is_empty() {
++            continue;
++        }
++        let mut targets: Vec<Target> = Vec::new();
++        // The parts named by address first, every round.
++        for &p in &c.at {
++            let twin = twin_of(p);
++            let twin = if twin != 0 && committed(twin) { twin } else { 0 };
++            targets.push(Target { cand: Cand { part: p, lo: p, hi: p + PART }, class: C_AT, twin });
++        }
++        let mut taken = vec![0usize; NCLASS];
++        turn += 1;
++        'fill: loop {
++            let before = targets.len();
++            for j in 0..classes.len() {
++                let k = classes[(j + turn) % classes.len()];
++                if targets.len() >= c.pages + c.at.len() {
++                    break 'fill;
++                }
++                let r = &cands[k];
++                if taken[k] < r.len() {
++                    let cand = r[(taken[k] + turn) % r.len()];
++                    taken[k] += 1;
++                    if !targets.iter().any(|t| t.cand.part == cand.part || t.twin == cand.part) {
++                        let twin = twin_of(cand.part);
++                        let twin = if matches!(k, C_VIEWS | C_VIEWS_PHYS | C_TEX | C_AT) && twin != 0 && committed(twin) { twin } else { 0 };
++                        targets.push(Target { cand, class: k, twin });
++                    }
++                }
++            }
++            if targets.len() == before {
++                break;
++            }
++        }
++        // Every address to arm (a target's part and its twin), sorted; listened to first.
++        let mut parts: Vec<(usize, u32)> = Vec::new();
++        for (t, x) in targets.iter().enumerate() {
++            parts.push((x.cand.part, t as u32));
++            if x.twin != 0 {
++                parts.push((x.twin, t as u32));
++            }
++        }
++        parts.sort_unstable();
++        parts.dedup_by_key(|p| p.0);
++        parts.truncate(MOST);
++        for (i, &(p, t)) in parts.iter().enumerate() {
++            LISTEN_AT[i].store(p, Relaxed);
++            LISTEN_TW[i].store(targets[t as usize].twin != 0, Relaxed);
++        }
++        let tells0 = TELL_N.load(Relaxed).min(TCAP);
++        LISTEN_N.store(parts.len(), Release);
++        LISTENING.store(true, Release);
++        let d0 = drain_no();
++        wait_until(|| drain_no() >= d0 + LISTEN_DRAINS, 400);
++        let round = ROUND.fetch_add(1, Relaxed) + 1;
++        let recs0 = REC_N.load(Relaxed).min(RCAP);
++        for (i, &(p, t)) in parts.iter().enumerate() {
++            ARMED_AT[i].store(p, Relaxed);
++            TARGET[i].store(t, Relaxed);
++            STATE[i].store(S_DEAD, Relaxed);
++            TRAPS[i].store(0, Relaxed);
++            OLD[i].store(0, Relaxed);
++        }
++        ARMED_N.store(parts.len(), Release);
++        REARM_OK.store(true, Release);
++        ACTIVE.store(true, Release);
++        let mut armed = vec![false; parts.len()];
++        for (i, &(p, _)) in parts.iter().enumerate() {
++            let ok = crate::watch::census_unguarded(p, || {
++                use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEMORY_BASIC_INFORMATION, PAGE_READWRITE, VirtualProtect, VirtualQuery};
++                let _spin = Spin::take(i);
++                // SAFETY: plain data filled in by the query.
++                let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
++                // SAFETY: a valid out pointer of the right size.
++                let n = unsafe { VirtualQuery(p as *const _, &mut info, size_of_val(&info)) };
++                if n == 0 || info.State != MEM_COMMIT || info.Protect & 0xff != PAGE_READWRITE {
++                    return false;
++                }
++                let mut old = 0u32;
++                // SAFETY: title memory, plain read-write (its modifiers kept); only its protection changes.
++                if unsafe { VirtualProtect(p as *const _, PART, read_only(info.Protect), &mut old) } == 0 {
++                    return false;
++                }
++                if old != info.Protect {
++                    // Changed between the query and the change: as it was, and not armed.
++                    // SAFETY: as above.
++                    unsafe { VirtualProtect(p as *const _, PART, old, &mut old) };
++                    return false;
++                }
++                OLD[i].store(old, Relaxed);
++                STATE[i].store(S_RO, Relaxed);
++                true
++            });
++            armed[i] = ok == Some(true);
++        }
++        let f0 = crate::frame::current();
++        wait_until(|| crate::frame::current() > f0 + c.frames, 150 * c.frames + 100);
++        let frames_held = crate::frame::current().saturating_sub(f0).max(1);
++        // Give back.
++        REARM_OK.store(false, Release);
++        for (i, &(p, _)) in parts.iter().enumerate() {
++            let done = crate::watch::census_unguarded(p, || {
++                let _spin = Spin::take(i);
++                if STATE[i].swap(S_DEAD, Relaxed) == S_RO {
++                    protect(p, OLD[i].load(Relaxed));
++                }
++            });
++            if done.is_none() {
++                // The guards hold the block now (their protection stays), or leave it alone for a kernel write or a
++                // change of mapping (then ours must go: whook-1 left such a part read-only and the title's next store
++                // into it ended the run).
++                let _spin = Spin::take(i);
++                if STATE[i].swap(S_DEAD, Relaxed) == S_RO && !crate::watch::guarded_block(p / crate::watch::PAGE) {
++                    protect(p, OLD[i].load(Relaxed));
++                }
++            }
++        }
++        let d1 = drain_no();
++        wait_until(|| drain_no() >= d1 + SETTLE_DRAINS, 400);
++        LISTENING.store(false, Release);
++        // Steps still under way find their round over.
++        std::thread::sleep(std::time::Duration::from_millis(2));
++        // No part may stay read-only by our hand: each armed one looked at once more.
++        for (i, &(p, _)) in parts.iter().enumerate() {
++            if armed[i] {
++                let _spin = Spin::take(i);
++                leftover(p, i);
++            }
++        }
++        ACTIVE.store(false, Release);
++        let recs1 = REC_N.load(Acquire).min(RCAP);
++        let tells1 = TELL_N.load(Acquire).min(TCAP);
++        judge_round(&mut book, &targets, &parts, &armed, frames_held, round, recs0..recs1, tells0..tells1);
++        book.rounds += 1;
++        // The tables fill up: start them anew between rounds (what was judged is in the book).
++        if recs1 > RCAP / 2 {
++            REC_N.store(0, Release);
++        }
++        if tells1 > TCAP / 2 {
++            TELL_N.store(0, Release);
++        }
++        if last_line.elapsed().as_secs() >= c.line_s {
++            last_line = std::time::Instant::now();
++            line(&book, c.top);
++        }
++    }
++}
++
++/// A write as judged.
++#[derive(Clone, Copy, Debug, Default, PartialEq)]
++pub(crate) struct W {
++    pub(crate) seq: u64,
++    pub(crate) drain: u64,
++    pub(crate) a: usize,
++    pub(crate) b: usize,
++}
++
++/// A tell as judged.
++#[derive(Clone, Copy, Debug, PartialEq)]
++pub(crate) struct T {
++    pub(crate) seq: u64,
++    pub(crate) drain: u64,
++    pub(crate) a: usize,
++    pub(crate) b: usize,
++    pub(crate) tag: u8,
++    pub(crate) src: u8,
++}
++
++#[derive(Clone, Copy, Debug, PartialEq)]
++pub(crate) enum Verdict {
++    /// Told in time, mostly by this tell (kind, producer).
++    Told(u8, u8),
++    Partly,
++    Late,
++    Untold,
++}
++
++/// Whether `ivs` cover `[a, b)` whole.
++fn covers(ivs: &mut [(usize, usize)], a: usize, b: usize) -> bool {
++    ivs.sort_unstable();
++    let mut at = a;
++    for &(x, y) in ivs.iter() {
++        if x > at {
++            break;
++        }
++        at = at.max(y);
++        if at >= b {
++            return true;
++        }
++    }
++    at >= b
++}
++
++/// How `w` was told by `tells` (and, apart, whether the census-only tells of the hooks that are off would tell it
++/// in time: that tell's kind).
++pub(crate) fn judge(w: &W, tells: &[T], hold: u64) -> (Verdict, Option<u8>) {
++    let mut in_time: Vec<(usize, usize)> = Vec::new();
++    let mut with_off: Vec<(usize, usize)> = Vec::new();
++    let mut any: Vec<(usize, usize)> = Vec::new();
++    let mut best: Option<(usize, u8, u8)> = None;
++    let mut off_tag = None;
++    for t in tells {
++        if t.tag == T_OURS || t.tag == T_READ || t.b <= w.a || t.a >= w.b {
++            continue;
++        }
++        let overlap = t.b.min(w.b) - t.a.max(w.a);
++        let timely = if t.seq > w.seq {
++            t.drain <= w.drain
++        } else {
++            before_kind(t.tag) && w.drain.saturating_sub(t.drain) < hold
++        };
++        let after = t.seq > w.seq;
++        if timely {
++            with_off.push((t.a, t.b));
++            if off_hook(t.tag) {
++                off_tag.get_or_insert(t.tag);
++                continue;
++            }
++            in_time.push((t.a, t.b));
++            if best.is_none_or(|b| overlap > b.0) {
++                best = Some((overlap, t.tag, t.src));
++            }
++        }
++        if (timely || after) && !off_hook(t.tag) {
++            any.push((t.a, t.b));
++        }
++    }
++    let verdict = if !in_time.is_empty() && covers(&mut in_time, w.a, w.b) {
++        let (_, tag, src) = best.unwrap_or((0, 0, 0));
++        Verdict::Told(tag, src)
++    } else if !any.is_empty() && covers(&mut any, w.a, w.b) {
++        Verdict::Late
++    } else if !in_time.is_empty() {
++        Verdict::Partly
++    } else {
++        Verdict::Untold
++    };
++    let would = (!matches!(verdict, Verdict::Told(..)) && !with_off.is_empty() && covers(&mut with_off, w.a, w.b)).then_some(off_tag).flatten();
++    (verdict, would)
++}
++
++#[allow(clippy::too_many_arguments)]
++fn judge_round(
++    book: &mut Book, targets: &[Target], parts: &[(usize, u32)], armed: &[bool], frames: u64, round: u64,
++    recs: std::ops::Range<usize>, tells: std::ops::Range<usize>,
++) {
++    let mut seen = [false; NCLASS];
++    for (i, &(_, t)) in parts.iter().enumerate() {
++        if armed[i] {
++            let k = targets[t as usize].class;
++            book.classes[k].armed += 1;
++            book.classes[k].part_frames += frames;
++            seen[k] = true;
++        }
++    }
++    for (k, s) in seen.iter().enumerate() {
++        if *s {
++            book.classes[k].rounds += 1;
++        }
++    }
++    let ts: Vec<T> = TELLS[tells]
++        .iter()
++        .map(|t| {
++            let (a, info) = (t[0].load(Relaxed) as usize, t[1].load(Relaxed));
++            let len = (info & 0xffff_ffff_ffff) as usize;
++            T { seq: t[3].load(Acquire), drain: t[2].load(Relaxed), a, b: a + len, tag: (info >> 48) as u8, src: (info >> 56) as u8 }
++        })
++        .collect();
++    let (title_lo, title_hi) = crate::loadmeter::title_range();
++    for k in recs {
++        let r = &RECS[k];
++        let w9 = r[9].load(Acquire);
++        if (w9 >> 48) != (round & 0xffff) {
++            continue;
++        }
++        let i = (w9 >> 32 & 0xffff) as usize;
++        let Some(&(part, t)) = parts.get(i) else { continue };
++        let target = targets[t as usize];
++        let frames4 = [r[0].load(Relaxed), r[1].load(Relaxed), r[2].load(Relaxed), r[3].load(Relaxed)];
++        let at = r[4].load(Relaxed) as usize;
++        let (sa, ss) = (r[5].load(Relaxed) as usize, r[6].load(Relaxed) as usize);
++        let ch = r[7].load(Relaxed);
++        let flags = ch >> 48;
++        let (count, lo, hi) = (ch & 0xffff, (ch >> 16 & 0xffff) as usize, (ch >> 32 & 0xffff) as usize);
++        // The write's bytes (CPU side): the store as decoded, else what changed, else the byte that faulted.
++        let (a, b) = if ss != 0 && sa <= at && at < sa + ss {
++            (sa, sa + ss)
++        } else if flags & F_STEPPED != 0 && count != 0 {
++            (part + lo, part + hi + 1)
++        } else {
++            (at, at + 1)
++        };
++        let rip = frames4[0] as usize;
++        let title = (title_lo..title_hi).contains(&rip);
++        let ours = !title && crate::safecopy::failing_exit(rip).is_some() || own_code(rip);
++        let cn = &mut book.classes[target.class];
++        if ours {
++            cn.ours += 1;
++            continue;
++        }
++        if title { cn.title += 1 } else { cn.other += 1 }
++        let w = W { seq: r[8].load(Relaxed), drain: w9 & 0xffff_ffff, a, b };
++        let (verdict, would) = judge(&w, &ts, HOLD);
++        let s = book.sites.entry((target.class, frames4[0], frames4[1], frames4[2])).or_default();
++        s.r3 = frames4[3];
++        s.writes += 1;
++        s.bytes += (b - a) as u64;
++        if flags & F_STEPPED == 0 {
++            s.not_stepped += 1;
++        } else if count == 0 {
++            s.same += 1;
++        } else {
++            s.changed += 1;
++            s.bytes_changed += count;
++        }
++        match verdict {
++            Verdict::Told(tag, src) => {
++                s.told += 1;
++                *s.by.entry((tag, src)).or_default() += 1;
++            }
++            Verdict::Partly => s.partly += 1,
++            Verdict::Late => s.late += 1,
++            Verdict::Untold => {
++                s.untold += 1;
++                s.untold_bytes += (b - a) as u64;
++                if count != 0 {
++                    s.untold_changed += 1;
++                }
++                if s.sample == 0 {
++                    s.sample = a;
++                }
++            }
++        }
++        if let Some(tag) = would {
++            *s.would.entry(tag).or_default() += 1;
++            if verdict == Verdict::Untold {
++                s.would_untold += 1;
++            }
++        }
++        // (whook-4) Read by a refresh in its round (the write's bytes, or their twin's, met by a refreshed range).
++        if ts.iter().any(|t| t.tag == T_READ && t.a < b && a < t.b) {
++            s.read += 1;
++            if verdict == Verdict::Untold {
++                s.untold_read += 1;
++                s.untold_read_bytes += (b - a) as u64;
++            }
++        }
++        s.slots[usize::from(crate::ledger::census_slot_class(a)).min(2)] += 1;
++        // Inside the range the refresh asked (at the part's own address or its twin's).
++        let delta = if part == target.cand.part & !(PART - 1) || target.twin == 0 { 0isize } else { target.cand.part as isize - target.twin as isize };
++        let (ra, rb) = (a.wrapping_add_signed(delta), b.wrapping_add_signed(delta));
++        if target.cand.lo <= ra && rb <= target.cand.hi.max(target.cand.lo + 1) {
++            s.inside += 1;
++        }
++    }
++}
++
++/// Whether `rip` lies in our own executable.
++fn own_code(rip: usize) -> bool {
++    static OWN: OnceLock<(usize, usize)> = OnceLock::new();
++    let (lo, hi) = *OWN.get_or_init(|| module_of(own_code as *const () as usize).map_or((0, 0), |(base, _, size)| (base, base + size)));
++    (lo..hi).contains(&rip)
++}
++
++/// The module holding `address`: its base, file name and image size.
++fn module_of(address: usize) -> Option<(usize, String, usize)> {
++    use windows_sys::Win32::System::LibraryLoader::{
++        GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, GetModuleFileNameW, GetModuleHandleExW,
++    };
++    let mut module = std::ptr::null_mut();
++    let mut path = [0u16; 260];
++    // SAFETY: an address, no name; plain queries into our buffers; the module's mapped PE headers read.
++    unsafe {
++        let flags = GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT;
++        if GetModuleHandleExW(flags, address as *const u16, &mut module) == 0 {
++            return None;
++        }
++        let len = GetModuleFileNameW(module, path.as_mut_ptr(), path.len() as u32) as usize;
++        let name = String::from_utf16_lossy(&path[..len]).rsplit('\\').next().unwrap_or("?").to_string();
++        let base = module as usize;
++        let nt = base + ((base + 0x3c) as *const u32).read_unaligned() as usize;
++        // OptionalHeader.SizeOfImage (PE32+): 24 + 56 bytes into the NT headers.
++        let size = ((nt + 24 + 56) as *const u32).read_unaligned() as usize;
++        Some((base, name, size))
++    }
++}
++
++/// A code address as the title image's (at its preferred base) or a module's.
++fn code_name(address: u64) -> String {
++    const PREFERRED: usize = 0x1_4000_0000;
++    let a = address as usize;
++    if a == 0 {
++        return "-".into();
++    }
++    let (lo, hi) = crate::loadmeter::title_range();
++    if (lo..hi).contains(&a) {
++        return format!("{:#x}", a - lo + PREFERRED);
++    }
++    match module_of(a) {
++        Some((base, name, _)) => format!("{name}+{:#x}", a - base),
++        None => format!("{a:#x}"),
++    }
++}
++
++fn line(book: &Book, top: usize) {
++    let frames = crate::frame::current().saturating_sub(book.frames0).max(1);
++    let secs = book.began.elapsed().as_secs_f64().max(1.0);
++    tracing::info!(
++        "writer census (VICTORY_WRITER_CENSUS, WH1), since the start: {} rounds over {frames} frames ({:.0} s); handler {:.2} ms a second \
++         ({:.0} faults, {:.0} steps a second); lost: records {}, tells {}; parts given back for the kernel or a remap {}, saturated {}, \
++         taken by the guards {}; stores made again behind another thread's step {}, parts opened after their give-back {}",
++        book.rounds,
++        secs,
++        N[N_HANDLER_NS].load(Relaxed) as f64 / 1e6 / secs,
++        N[N_FAULTS].load(Relaxed) as f64 / secs,
++        N[N_STEPS].load(Relaxed) as f64 / secs,
++        N[N_REC_LOST].load(Relaxed),
++        N[N_TELL_LOST].load(Relaxed),
++        N[N_RELEASED].load(Relaxed),
++        N[N_SATURATED].load(Relaxed),
++        N[N_GUARDED].load(Relaxed),
++        N[N_RACED].load(Relaxed),
++        N[N_LEFTOVER].load(Relaxed),
++    );
++    for k in 0..NCLASS {
++        let cn = book.classes[k];
++        if !wanted(k) {
++            continue;
++        }
++        let asked = SEEN_BYTES[k].load(Relaxed) as f64 / frames as f64;
++        let armed_bytes = (cn.part_frames as f64 * PART as f64) / frames as f64;
++        let sites: Vec<(&(usize, u64, u64, u64), &Site)> = book.sites.iter().filter(|(key, _)| key.0 == k).collect();
++        let sum = |f: fn(&Site) -> u64| sites.iter().map(|(_, s)| f(s)).sum::<u64>();
++        tracing::info!(
++            "writer census [{}] ({}): sampled {} rounds, {} parts armed, {} part-frames = {:.1} KiB a frame armed against {:.1} KiB a \
++             frame the refreshes asked ({:.3} %; refresh parts offered {:.1} a frame); writes by the title {}, by us {}, by other \
++             modules {}; title+other writes judged: TOLD {}, partly {}, late {}, UNTOLD {} (of them changed bytes {}), would be told \
++             by a hook that is off {} (of them untold {}); writes a refresh read in their round {}, of them UNTOLD {} ({} bytes); writer sites {}",
++            KEYS[k],
++            NAMES[k],
++            cn.rounds,
++            cn.armed,
++            cn.part_frames,
++            armed_bytes / 1024.0,
++            asked / 1024.0,
++            if asked > 0.0 { 100.0 * armed_bytes / asked } else { 0.0 },
++            SEEN[k].load(Relaxed) as f64 / frames as f64,
++            cn.title,
++            cn.ours,
++            cn.other,
++            sum(|s| s.told),
++            sum(|s| s.partly),
++            sum(|s| s.late),
++            sum(|s| s.untold),
++            sum(|s| s.untold_changed),
++            sum(|s| s.would.values().sum()),
++            sum(|s| s.would_untold),
++            sum(|s| s.read),
++            sum(|s| s.untold_read),
++            sum(|s| s.untold_read_bytes),
++            sites.len(),
++        );
++        let mut sorted = sites;
++        sorted.sort_by_key(|(_, s)| std::cmp::Reverse((s.untold_changed, s.untold + s.partly + s.late, s.writes)));
++        for (key, s) in sorted.into_iter().take(top) {
++            let mut by: Vec<(&(u8, u8), &u64)> = s.by.iter().collect();
++            by.sort_by_key(|x| std::cmp::Reverse(*x.1));
++            let by: Vec<String> = by.iter().take(3).map(|((t, src), n)| format!("{} x{n}", tag_name(*t, *src))).collect();
++            let would: Vec<String> = s.would.iter().map(|(t, n)| format!("{} x{n}", tag_name(*t, 0))).collect();
++            tracing::info!(
++                "writer census site [{}] {} < {} < {} < {}: writes {} (changed {}, same {}, not stepped {}), bytes {} (changed {}); TOLD {} \
++                 ({}), partly {}, late {}, UNTOLD {} (changed {}, {} bytes, e.g. {:#x}); would be told by: {}; slot virtual/physical/none \
++                 {}/{}/{}; inside the refreshed range {}; read by a refresh in their round {} (untold {})",
++                KEYS[k],
++                code_name(key.1),
++                code_name(key.2),
++                code_name(key.3),
++                code_name(s.r3),
++                s.writes,
++                s.changed,
++                s.same,
++                s.not_stepped,
++                s.bytes,
++                s.bytes_changed,
++                s.told,
++                if by.is_empty() { "-".into() } else { by.join(", ") },
++                s.partly,
++                s.late,
++                s.untold,
++                s.untold_changed,
++                s.untold_bytes,
++                s.sample,
++                if would.is_empty() { "-".into() } else { would.join(", ") },
++                s.slots[1],
++                s.slots[2],
++                s.slots[0],
++                s.inside,
++                s.read,
++                s.untold_read,
++            );
++        }
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    fn t(seq: u64, drain: u64, a: usize, b: usize, tag: u8) -> T {
++        T { seq, drain, a, b, tag, src: 0 }
++    }
++
++    #[test]
++    fn a_tell_after_the_bytes_before_the_next_drain_tells_them() {
++        let w = W { seq: 10, drain: 5, a: 100, b: 108 };
++        assert_eq!(judge(&w, &[t(11, 5, 96, 200, T_AFTER)], HOLD).0, Verdict::Told(T_AFTER, 0));
++        // After the next drain: late.
++        assert_eq!(judge(&w, &[t(11, 6, 96, 200, T_AFTER)], HOLD).0, Verdict::Late);
++        // A tell after the bytes that came before the write told an earlier write, not this one.
++        assert_eq!(judge(&w, &[t(9, 5, 96, 200, T_AFTER)], HOLD).0, Verdict::Untold);
++        // Our own writes' tells never tell the title's; nor does a refresh's read of the bytes.
++        assert_eq!(judge(&w, &[t(11, 5, 96, 200, T_OURS)], HOLD).0, Verdict::Untold);
++        assert_eq!(judge(&w, &[t(11, 5, 96, 200, T_READ)], HOLD), (Verdict::Untold, None));
++    }
++
++    #[test]
++    fn a_tell_before_the_bytes_counts_within_the_hold() {
++        let w = W { seq: 10, drain: 5, a: 100, b: 108 };
++        assert_eq!(judge(&w, &[t(3, 3, 0, 4096, T_ALLOC)], HOLD).0, Verdict::Told(T_ALLOC, 0));
++        assert_eq!(judge(&w, &[t(3, 2, 0, 4096, T_ALLOC)], HOLD).0, Verdict::Untold, "older than the hold");
++        assert_eq!(judge(&w, &[t(3, 5, 0, 4096, T_BEFORE)], HOLD).0, Verdict::Told(T_BEFORE, 0));
++    }
++
++    #[test]
++    fn bytes_covered_in_pieces_and_partly() {
++        let w = W { seq: 10, drain: 5, a: 100, b: 200 };
++        let both = [t(11, 5, 100, 150, T_HOOK), t(12, 5, 150, 200, T_AFTER)];
++        assert!(matches!(judge(&w, &both, HOLD).0, Verdict::Told(..)));
++        assert_eq!(judge(&w, &both[..1], HOLD).0, Verdict::Partly);
++        assert_eq!(judge(&w, &[t(11, 5, 300, 400, T_HOOK)], HOLD).0, Verdict::Untold);
++    }
++
++    #[test]
++    fn a_hook_that_is_off_would_tell() {
++        let w = W { seq: 10, drain: 5, a: 100, b: 108 };
++        let (v, would) = judge(&w, &[t(9, 5, 0, 0x180, T_OFF_RECORD)], HOLD);
++        assert_eq!((v, would), (Verdict::Untold, Some(T_OFF_RECORD)));
++        let (v, would) = judge(&w, &[t(9, 5, 0, 0x180, T_OFF_RECORD), t(11, 5, 100, 108, T_AFTER)], HOLD);
++        assert_eq!((v, would), (Verdict::Told(T_AFTER, 0), None));
++    }
++
++    #[test]
++    fn a_views_page_has_its_twin_and_parts_are_picked_inside() {
++        assert_eq!(twin_of(0x7_1234_5000), 0x1_1234_5000);
++        assert_eq!(twin_of(0x1_1234_5000), 0x7_1234_5000);
++        assert_eq!(twin_of(0x15d2_0000), 0);
++        assert_eq!(twin_of(0xd_0000_0000), 0);
++        for n in 0..200 {
++            let p = pick_part(0x1000_0123, 0x1000_9000, n);
++            assert!(p % PART == 0 && (0x1000_0000..0x1000_9000).contains(&p));
++        }
++        assert_eq!(pick_part(0x2000, 0x2001, 7), 0x2000);
++    }
++}

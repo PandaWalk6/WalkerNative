@@ -1,0 +1,863 @@
+diff --git a/crates/victory-gpu/src/descriptor/host.rs b/crates/victory-gpu/src/descriptor/host.rs
+index b86ba10..9e83609 100644
+--- a/crates/victory-gpu/src/descriptor/host.rs
++++ b/crates/victory-gpu/src/descriptor/host.rs
+@@ -3228,14 +3228,21 @@ impl HostHeap {
+     /// Makes slot `index` (a dynamic one) from `view`; a null view if the
+     /// host cannot.
+     pub(crate) fn make_at(&self, index: u32, view: &View) {
++        // (Engineer TB1, `VICTORY_TPROF=1` / the bench's timed loops) Its two parts.
++        #[cfg(feature = "diagnostics")]
++        let mut tp = crate::tprof::Part::begin();
+         let kept = make_twinned(view, self.at(index), self.twin(index));
+         if kept.is_none() {
+             null_for(view, self.at(index));
+         }
++        #[cfg(feature = "diagnostics")]
++        tp.lap(crate::tprof::P_AT_VIEW);
+         self.put(index);
+         self.twin_made(index, kept.is_some() && twinned(view));
+         self.write_stride(index, if kept.is_some() { view_stride_word(view) } else { 0 });
+         self.keep(index, kept.flatten());
++        #[cfg(feature = "diagnostics")]
++        tp.lap(crate::tprof::P_AT_REST);
+     }
+ 
+     /// Makes slot `index` (a dynamic one) the view the record `words` names,
+@@ -3266,6 +3273,10 @@ impl HostHeap {
+         if self.sampler {
+             return None;
+         }
++        // (Engineer TB1, `VICTORY_TPROF=1` / the bench's timed loops) Its parts: lookup, a miss's making, the copies,
++        // the rest.
++        #[cfg(feature = "diagnostics")]
++        let mut tp = crate::tprof::Part::begin();
+         LIST_VIEWS.with(|views| {
+             let mut views = views.borrow_mut();
+             if views.is_none() {
+@@ -3278,6 +3289,13 @@ impl HostHeap {
+                 // (Round 22) A new run: what the cache handed out before is
+                 // named by no entry of `made` any more.
+                 views.run += 1;
++                // (Engineer TB1, `VICTORY_VIEW_KEEP`) The run's mode, and room in the kept heap.
++                views.keep = view_keep();
++                if views.keep != 0
++                    && let Some(kv) = views.kept.as_mut()
++                {
++                    kv.run_begins();
++                }
+             }
+             let twins = self.twins.get(index as usize).is_some();
+             if !views.made.contains_key(&words) {
+@@ -3296,7 +3314,10 @@ impl HostHeap {
+                 // view another list of this thread made: its descriptor is
+                 // copied from the cache's slots (`from`), not made again.
+                 let cache = crate::round22::buffer_view_cache();
++                // (Engineer TB1, `VICTORY_VIEW_KEEP`) A texture's shader resource view: from the thread's kept ones.
++                let keep_it = views.keep != 0 && !twin && matches!(view, View::Shader(..)) && is_texture_view(&view);
+                 let (kept, from) = match if cache != 0 { buffer_ask(&view) } else { None } {
++                    _ if keep_it => views.kept_view(words, &view, at)?,
+                     Some(ask) => views.cached(words, &view, ask, at, twin, cache == 2)?,
+                     _ => (make_twinned(&view, views.slot(at), Some(views.slot(at + 1)))?, None),
+                 };
+@@ -3308,17 +3329,25 @@ impl HostHeap {
+                     tabled: None,
+                 };
+                 views.made.insert(words, ListView { view, at, twin, stride_word, kept, listed, list_kept: false, from });
++                #[cfg(feature = "diagnostics")]
++                tp.lap(crate::tprof::P_ML_MISS);
+             }
+             let (at, from) = views.made.get(&words).map(|m| (m.at, m.from))?;
+             let (slot0, slot1) = from.unwrap_or((views.slot(at), views.slot(at + 1)));
+             let made = views.made.get_mut(&words)?;
++            #[cfg(feature = "diagnostics")]
++            tp.lap(crate::tprof::P_ML_LOOKUP);
+             match batch.as_deref_mut() {
+                 None => {
+                     self.copy_from(index, slot0);
+                     if made.twin && twins {
+                         self.copy_from(self.raw + index, slot1);
++                        #[cfg(feature = "diagnostics")]
++                        tp.lap(crate::tprof::P_ML_COPY);
+                         self.twins[index as usize].store(true, std::sync::atomic::Ordering::Relaxed);
+                     } else {
++                        #[cfg(feature = "diagnostics")]
++                        tp.lap(crate::tprof::P_ML_COPY);
+                         self.clear_twin(index);
+                     }
+                     self.write_stride(index, made.stride_word);
+@@ -3340,6 +3369,8 @@ impl HostHeap {
+                             batch.copies.push((self.cpu(self.raw + index), slot1));
+                         }
+                     }
++                    #[cfg(feature = "diagnostics")]
++                    tp.lap(crate::tprof::P_ML_COPY);
+                     if made.twin && twins {
+                         self.twins[index as usize].store(true, std::sync::atomic::Ordering::Relaxed);
+                     } else {
+@@ -3357,6 +3388,8 @@ impl HostHeap {
+                     }
+                 }
+             }
++            #[cfg(feature = "diagnostics")]
++            tp.lap(crate::tprof::P_ML_REST);
+             Some(made.listed)
+         })
+     }
+@@ -3406,6 +3439,7 @@ impl HostHeap {
+     /// The raw twin of slot `index` is a null view again.
+     fn clear_twin(&self, index: u32) {
+         if let Some(made) = self.twins.get(index as usize)
++            && (!slot_lean() || made.load(std::sync::atomic::Ordering::Relaxed))
+             && made.swap(false, std::sync::atomic::Ordering::Relaxed)
+         {
+             null_buffer_view(self.at(self.raw + index));
+@@ -5242,6 +5276,22 @@ pub(crate) fn pop_causes() -> [u64; 4] {
+     [all.saturating_sub(kept), kept, LATE[3].load(Relaxed), STALE[0].load(Relaxed)]
+ }
+ 
++/// (Engineer TB1, `VICTORY_SLOT_LEAN=1`, default off; in diagnostics builds `VICTORY_AB` may name it) A slot whose raw
++/// twin is already a null view is not swapped to say so again: [`HostHeap::clear_twin`] reads the flag first and
++/// swaps only a set one. Each new slot of a table whose view has no twin (textures) did a locked read-modify-write
++/// on a flag array the six threads share line by line (their dynamic runs lie side by side), for nothing.
++fn slot_lean() -> bool {
++    #[cfg(feature = "diagnostics")]
++    {
++        static BIT: std::sync::OnceLock<Option<u32>> = std::sync::OnceLock::new();
++        if let Some(bit) = *BIT.get_or_init(|| crate::ab::bit("VICTORY_SLOT_LEAN")) {
++            return crate::ab::on(bit);
++        }
++    }
++    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
++    *ON.get_or_init(|| std::env::var_os("VICTORY_SLOT_LEAN").is_some_and(|v| v == "1"))
++}
++
+ /// Whether a slot already made from its record is told so without the lock
+ /// (`VICTORY_QUICK_MIRROR=0`: with it, as before).
+ fn quick_mirror() -> bool {
+@@ -6740,6 +6790,11 @@ struct ListViews {
+     /// and whether making their heap failed (then views are made as before).
+     bufs: Option<BufViews>,
+     bufs_failed: bool,
++    /// (Engineer TB1, `VICTORY_VIEW_KEEP`) Texture views' descriptors kept across lists ([`KeptViews`]), whether
++    /// making their heap failed, and the mode this run (recording) took at its start ([`view_keep`]).
++    kept: Option<KeptViews>,
++    kept_failed: bool,
++    keep: u8,
+ }
+ 
+ impl ListViews {
+@@ -6759,7 +6814,19 @@ impl ListViews {
+                 .ok()?;
+             let step = host.device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) as usize;
+             let start = heap.GetCPUDescriptorHandleForHeapStart().ptr;
+-            Some(ListViews { recording: 0, heap, step, start, made: Default::default(), run: 0, bufs: None, bufs_failed: false })
++            Some(ListViews {
++                recording: 0,
++                heap,
++                step,
++                start,
++                made: Default::default(),
++                run: 0,
++                bufs: None,
++                bufs_failed: false,
++                kept: None,
++                kept_failed: false,
++                keep: 0,
++            })
+         }
+     }
+ 
+@@ -6861,6 +6928,218 @@ impl ListViews {
+         debug_assert!(i < Self::SLOTS && !windows::core::Interface::as_raw(&self.heap).is_null());
+         D3D12_CPU_DESCRIPTOR_HANDLE { ptr: self.start + i as usize * self.step }
+     }
++
++    /// (Engineer TB1, `VICTORY_VIEW_KEEP=1|verify`) The first use in this run of the texture view `view` (record
++    /// `words`, a shader resource view of a texture with a host copy): its hold and, when the thread kept a
++    /// descriptor of it made from the same host copy showing from the same first level, the kept slot to copy from.
++    /// Otherwise it is made the old way into this run's slot `at` and, made from the copy it found, kept. `verify`:
++    /// a would-be hit is made the old way as well, compared byte by byte, and the fresh one used.
++    fn kept_view(&mut self, words: [u32; 3], view: &View, at: u32) -> Option<(Kept, Option<(D3D12_CPU_DESCRIPTOR_HANDLE, D3D12_CPU_DESCRIPTOR_HANDLE)>)> {
++        use std::sync::atomic::Ordering::Relaxed;
++        let s0 = self.slot(at);
++        let View::Shader(resource, _) = view else {
++            return Some((make_twinned(view, s0, None)?, None));
++        };
++        let resource = *resource as crate::object::This;
++        if self.kept.is_none() && !self.kept_failed {
++            self.kept = KeptViews::new();
++            self.kept_failed = self.kept.is_none();
++        }
++        let (verify, step) = (self.keep == 2, self.step);
++        let Some(kv) = self.kept.as_mut() else {
++            return Some((make_twinned(view, s0, None)?, None));
++        };
++        // A hit: kept from this host copy, showing from the same first level.
++        if let Some(e) = kv.map.get(&words)
++            && e.resource == resource as usize
++            && let Some(copy) = crate::resource::made_copy(resource)
++            && std::sync::Weak::as_ptr(&e.copy) == std::sync::Arc::as_ptr(&copy)
++            && crate::resource::first_shown(resource) == e.first
++        {
++            let k = kv.slot(e.at);
++            if verify {
++                let fresh = make_twinned(view, s0, None);
++                // SAFETY: slots of two heaps the card does not see, `step` bytes each: plain memory on the drivers
++                // this runs on (as round 22's verify and `move_raw` rely on).
++                let same = unsafe {
++                    std::slice::from_raw_parts(s0.ptr as *const u8, step) == std::slice::from_raw_parts(k.ptr as *const u8, step)
++                };
++                let held = fresh.as_ref().is_some_and(|kept| {
++                    kept.as_ref().map(windows::core::Interface::as_raw) == Some(windows::core::Interface::as_raw(&copy.texture))
++                });
++                VIEW_KEEP_STATS[if same && held { KV_SAME } else { KV_DIFFERENT }].fetch_add(1, Relaxed);
++                if !(same && held) {
++                    static SAID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
++                    if SAID.fetch_add(1, Relaxed) < 20 {
++                        tracing::warn!(?view, same, held, "kept views (VICTORY_VIEW_KEEP=verify): a kept descriptor differs from the one made now");
++                    }
++                    kv.map.remove(&words);
++                }
++                return Some((fresh?, None));
++            }
++            VIEW_KEEP_STATS[KV_HIT].fetch_add(1, Relaxed);
++            #[cfg(feature = "diagnostics")]
++            crate::tprof::count(crate::tprof::P_KV_HIT, 1);
++            return Some((Some(copy.texture.clone()), Some((k, k))));
++        }
++        // A miss: made the old way; kept if it was made from the host copy there is before and after, showing from
++        // the same first level before and after (a copy remade or a level given memory meanwhile: not kept).
++        let before = (crate::resource::made_copy(resource), crate::resource::first_shown(resource));
++        let kept = make_twinned(view, s0, None)?;
++        VIEW_KEEP_STATS[KV_MADE].fetch_add(1, Relaxed);
++        #[cfg(feature = "diagnostics")]
++        crate::tprof::count(crate::tprof::P_KV_MADE, 1);
++        let after = (crate::resource::made_copy(resource), crate::resource::first_shown(resource));
++        if let (Some(copy), Some(again)) = (&before.0, &after.0)
++            && std::sync::Arc::ptr_eq(copy, again)
++            && before.1 == after.1
++            && kept.as_ref().map(windows::core::Interface::as_raw) == Some(windows::core::Interface::as_raw(&copy.texture))
++            && let Some(pair) = kv.place(words)
++            && let Some(host) = host()
++        {
++            // SAFETY: a slot of this thread's run heap and one of its kept heap, both heaps the card does not see.
++            unsafe { host.device.CopyDescriptorsSimple(1, kv.slot(pair), s0, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) };
++            kv.map.insert(words, KeptView { at: pair, resource: resource as usize, copy: std::sync::Arc::downgrade(copy), first: before.1 });
++        }
++        Some((kept, None))
++    }
++}
++
++/// (Engineer TB1, `VICTORY_VIEW_KEEP=1|verify`, default off; in diagnostics builds `VICTORY_AB` may name it) Texture
++/// views' descriptors kept across lists, by the thread that made them.
++///
++/// Why: a list made every view its tables hold once in its own run heap (`ListViews::made`, emptied for every
++/// list), so a texture view the frame's ~200 lists all read was made ~200 times a frame by the same few threads
++/// (`CreateShaderResourceView`), every frame. TP1's profile (tp-prof2): views copied into new tables 52k slots a
++/// frame, 48.9 thread-ms; the sampler puts 13.9 ms in the view-making calls.
++///
++/// What it keeps: shader resource views of textures (`View::Shader` whose resource is not a buffer), made from the
++/// texture's host copy. A kept descriptor is used again only while what it was made from still holds:
++/// - the record (`[tag, view, generation]`): a view slot written again gets a new generation, so another record;
++///   the title's resource freed frees its views (their records are never read again);
++/// - the host copy: the same `HostTexture` (`resource::made_copy`, compared by address; the kept entry holds only a
++///   `Weak`, so the copy is let go as before and its address is not taken by another while the entry lives). A copy
++///   remade (another size or format), grown into another texture, let go by the room rule and made again later, or
++///   let go with the title's resource: another address, or none: a miss, made the old way and kept anew;
++/// - the first level shown (`resource::first_shown`, levels on demand): a level given memory or taken away: a miss.
++/// - everything else the descriptor is made from is the view's own record or fixed for the run (the format checks,
++///   the E5 stand-in), or comes with the host copy (`base`).
++/// A miss whose host copy or first level changed while it was made is not kept. Buffer views, unordered access,
++/// placed views and constant views go the old way (round 22's `VICTORY_BUFFER_VIEW_CACHE` is the buffers'). The
++/// per-list state (`Listed`: read ready at an epoch, tabled) and the list's hold of the texture stay the list's: a
++/// kept descriptor only replaces the making. `verify`: every would-be hit is also made the old way and compared byte
++/// for byte (and its held texture), the fresh one used; a difference is logged and the entry dropped.
++pub(crate) fn view_keep() -> u8 {
++    static ENV: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
++    let own = *ENV.get_or_init(|| match std::env::var("VICTORY_VIEW_KEEP").as_deref().map(str::trim) {
++        Ok("1") => 1,
++        Ok("verify") => 2,
++        _ => 0,
++    });
++    #[cfg(feature = "diagnostics")]
++    {
++        static BIT: std::sync::OnceLock<Option<u32>> = std::sync::OnceLock::new();
++        if let Some(bit) = *BIT.get_or_init(|| crate::ab::bit("VICTORY_VIEW_KEEP")) {
++            return if crate::ab::on(bit) { own.max(1) } else { 0 };
++        }
++    }
++    own
++}
++
++/// (`VICTORY_VIEW_KEEP`) Since the start: first uses taken from a kept descriptor, made (and kept when they could
++/// be), verify's same and different, and the kept heaps emptied when full.
++pub(crate) static VIEW_KEEP_STATS: [std::sync::atomic::AtomicU64; 5] = [const { std::sync::atomic::AtomicU64::new(0) }; 5];
++const KV_HIT: usize = 0;
++const KV_MADE: usize = 1;
++const KV_SAME: usize = 2;
++const KV_DIFFERENT: usize = 3;
++const KV_EMPTIED: usize = 4;
++
++/// (`VICTORY_VIEW_KEEP`) For the frame-rate line: per frame since the last line.
++pub(crate) fn kept_views_line(frames: f64) {
++    use std::sync::atomic::Ordering::Relaxed;
++    static LAST: std::sync::Mutex<[u64; 5]> = std::sync::Mutex::new([0; 5]);
++    if view_keep() == 0 && LAST.lock().unwrap_or_else(|e| e.into_inner())[KV_MADE] == 0 {
++        return;
++    }
++    let now: [u64; 5] = VIEW_KEEP_STATS.each_ref().map(|c| c.load(Relaxed));
++    let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
++    let d: [f64; 5] = std::array::from_fn(|i| now[i].saturating_sub(last[i]) as f64 / frames.max(1.0));
++    *last = now;
++    tracing::info!(
++        "kept views (VICTORY_VIEW_KEEP={}) per frame: first uses in a list taken from a kept descriptor {:.0}, made {:.0}; verify: same {:.0}, DIFFERENT {} since the start; kept heaps emptied {:.2}",
++        view_keep(),
++        d[KV_HIT],
++        d[KV_MADE],
++        d[KV_SAME],
++        now[KV_DIFFERENT],
++        d[KV_EMPTIED]
++    );
++}
++
++/// (`VICTORY_VIEW_KEEP`) A thread's kept texture view descriptors, in a heap the card does not see, by record.
++struct KeptViews {
++    heap: ID3D12DescriptorHeap,
++    start: usize,
++    step: usize,
++    map: std::collections::HashMap<[u32; 3], KeptView, crate::host::AddressBuild>,
++    /// The next slot never handed out.
++    next: u32,
++}
++
++/// One kept descriptor: its slot, and what it was made from.
++struct KeptView {
++    at: u32,
++    resource: usize,
++    copy: std::sync::Weak<crate::resource::HostTexture>,
++    first: Option<u32>,
++}
++
++impl KeptViews {
++    const SLOTS: u32 = 32768;
++
++    fn new() -> Option<KeptViews> {
++        let host = host()?;
++        // SAFETY: plain object creation.
++        unsafe {
++            let heap: ID3D12DescriptorHeap = host
++                .device
++                .CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
++                    Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
++                    NumDescriptors: Self::SLOTS,
++                    ..Default::default()
++                })
++                .ok()?;
++            let step = host.device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) as usize;
++            let start = heap.GetCPUDescriptorHandleForHeapStart().ptr;
++            Some(KeptViews { heap, start, step, map: Default::default(), next: 0 })
++        }
++    }
++
++    fn slot(&self, i: u32) -> D3D12_CPU_DESCRIPTOR_HANDLE {
++        debug_assert!(i < Self::SLOTS && !windows::core::Interface::as_raw(&self.heap).is_null());
++        D3D12_CPU_DESCRIPTOR_HANDLE { ptr: self.start + i as usize * self.step }
++    }
++
++    /// The slot for `words`: its old one, else a new one; none when the heap is full (emptied at the next run).
++    fn place(&mut self, words: [u32; 3]) -> Option<u32> {
++        if let Some(e) = self.map.get(&words) {
++            return Some(e.at);
++        }
++        (self.next < Self::SLOTS).then(|| {
++            self.next += 1;
++            self.next - 1
++        })
++    }
++
++    /// At the start of a run (no copy from a kept slot is pending): emptied when nearly full.
++    fn run_begins(&mut self) {
++        if self.next >= Self::SLOTS / 8 * 7 {
++            self.map.clear();
++            self.next = 0;
++            VIEW_KEEP_STATS[KV_EMPTIED].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
++        }
++    }
+ }
+ 
+ thread_local! {
+diff --git a/crates/victory-gpu/src/draw.rs b/crates/victory-gpu/src/draw.rs
+index 1c84597..b340144 100644
+--- a/crates/victory-gpu/src/draw.rs
++++ b/crates/victory-gpu/src/draw.rs
+@@ -7706,7 +7706,13 @@ impl State {
+                 }
+                 continue;
+             }
+-            let Some(first) = host.dynamic(n).or_else(|| {
++            // (Engineer TB1, `VICTORY_TPROF=1` / the bench's timed loops) The run of dynamic slots taken.
++            #[cfg(feature = "diagnostics")]
++            let mut tpd = crate::tprof::Part::begin();
++            let first = host.dynamic(n);
++            #[cfg(feature = "diagnostics")]
++            tpd.lap(crate::tprof::P_DYNAMIC);
++            let Some(first) = first.or_else(|| {
+                 crate::host::settle_for_fence();
+                 host.dynamic(n)
+             }) else {
+@@ -7889,11 +7895,17 @@ impl State {
+                 ts.lap(10);
+             }
+             let index = first + k;
++            // (Engineer TB1, `VICTORY_TPROF=1` / the bench's timed loops) The title's record read.
++            #[cfg(feature = "diagnostics")]
++            let mut tps = crate::tprof::Part::begin();
++            let words = (list_views && !half.contains(&(slot, k * 8)))
++                .then(|| crate::descriptor::record_at(table + u64::from(k) * 32))
++                .flatten();
++            #[cfg(feature = "diagnostics")]
++            tps.lap(crate::tprof::P_SLOT_RECORD);
+             // A view this list has made before: its descriptor copied,
+             // and nothing more if nothing changed in the list since.
+-            if list_views
+-                && !half.contains(&(slot, k * 8))
+-                && let Some(words) = crate::descriptor::record_at(table + u64::from(k) * 32)
++            if let Some(words) = words
+                 && let Some(mut listed) = if batching {
+                     host.make_listed_batched(recording, words, index, &mut batch)
+                 } else {
+@@ -9055,6 +9067,9 @@ fn readable(list: &HostList, kind: ResourceType, view: &View, record: u64) {
+     const UNORDERED_ACCESS: u32 = 0x8;
+     // (Engineer D1, `VICTORY_TEX_AHEAD_SPLIT`) Steps timed while the texture pass runs on this thread.
+     crate::tex_ahead::sub_mark();
++    // (Engineer TB1, `VICTORY_TPROF=1` / the bench's timed loops) The same steps as parts of the profile.
++    #[cfg(feature = "diagnostics")]
++    let mut tp = crate::tprof::Part::begin();
+     let placed = crate::descriptor::host::placed_texture(view);
+     // (Fox port C2, F11) The texture views draws bind, meter only.
+     #[cfg(feature = "diagnostics")]
+@@ -9064,6 +9079,8 @@ fn readable(list: &HostList, kind: ResourceType, view: &View, record: u64) {
+     #[cfg(not(feature = "diagnostics"))]
+     let _ = record;
+     crate::tex_ahead::sub_lap(crate::tex_ahead::R_METER);
++    #[cfg(feature = "diagnostics")]
++    tp.lap(crate::tprof::P_RD_PLACED);
+     let view = placed.as_ref().unwrap_or(view);
+     // Buffer views read title memory: their range is copied at submission;
+     // what shaders write through unordered access goes back to it after.
+@@ -9092,6 +9109,8 @@ fn readable(list: &HostList, kind: ResourceType, view: &View, record: u64) {
+         }
+     }
+     crate::tex_ahead::sub_lap(crate::tex_ahead::R_BUFFER);
++    #[cfg(feature = "diagnostics")]
++    tp.lap(crate::tprof::P_RD_BUFFER);
+     match (view, kind) {
+         (View::Shader(resource, _), ResourceType::Srv) => {
+             // A view the title placed, in another format, in the memory of
+@@ -9104,8 +9123,10 @@ fn readable(list: &HostList, kind: ResourceType, view: &View, record: u64) {
+             #[cfg(feature = "diagnostics")]
+             drop(step);
+             crate::tex_ahead::sub_lap(crate::tex_ahead::R_ALIAS);
+-            if !aliased
+-                && let Some(t) = crate::resource::host_copy(*resource as This)
++            let found = if !aliased { crate::resource::host_copy(*resource as This) } else { None };
++            #[cfg(feature = "diagnostics")]
++            tp.lap(crate::tprof::P_RD_LOOKUP);
++            if let Some(t) = found
+                 && t.flags() & 0x7 == 0
+             {
+                 crate::tex_ahead::sub_lap(crate::tex_ahead::R_HOST_COPY);
+@@ -9122,6 +9143,8 @@ fn readable(list: &HostList, kind: ResourceType, view: &View, record: u64) {
+                 #[cfg(feature = "diagnostics")]
+                 drop(step);
+                 crate::tex_ahead::sub_lap(crate::tex_ahead::F_UNLAPPED);
++                #[cfg(feature = "diagnostics")]
++                tp.lap(crate::tprof::P_RD_UPLOAD);
+             }
+             // A depth texture shaders also write: what they wrote, first.
+             #[cfg(feature = "diagnostics")]
+@@ -9146,6 +9169,8 @@ fn readable(list: &HostList, kind: ResourceType, view: &View, record: u64) {
+             drop(step);
+             crate::tex_ahead::sub_lap(crate::tex_ahead::R_STATE);
+             #[cfg(feature = "diagnostics")]
++            tp.lap(crate::tprof::P_RD_STATE);
++            #[cfg(feature = "diagnostics")]
+             if tracing::enabled!(tracing::Level::DEBUG)
+                 && let Some(t) = crate::resource::host_resource(*resource as This)
+             {
+@@ -9174,6 +9199,8 @@ fn readable(list: &HostList, kind: ResourceType, view: &View, record: u64) {
+             }
+             #[cfg(feature = "diagnostics")]
+             drop(step);
++            #[cfg(feature = "diagnostics")]
++            tp.lap(crate::tprof::P_RD_STATE);
+         }
+         _ => {}
+     }
+diff --git a/crates/victory-gpu/src/list/thin.rs b/crates/victory-gpu/src/list/thin.rs
+index e44d05b..3107df7 100644
+--- a/crates/victory-gpu/src/list/thin.rs
++++ b/crates/victory-gpu/src/list/thin.rs
+@@ -1544,6 +1544,9 @@ pub(crate) fn line(frames: f64) {
+     // (Engineer TP1, `VICTORY_TPROF=1`) The translation profile's lines.
+     #[cfg(feature = "diagnostics")]
+     crate::tprof::line(frames, tprof_name);
++    // (Engineer TB1, `VICTORY_VIEW_KEEP`, `VICTORY_FIND_NEAR`) Their lines.
++    crate::descriptor::host::kept_views_line(frames);
++    crate::shadow::near_line(frames);
+     let s: Vec<f64> = STATS.iter().map(|s| s.swap(0, Relaxed) as f64 / frames).collect();
+     tracing::info!(
+         "list calls translated by threads of ours per frame (VICTORY_THIN): {:.0} in {:.1} ms (all threads), {:.1} lists, {:.1} pieces; left in the middle {:.2}",
+diff --git a/crates/victory-gpu/src/list/thin/bench.rs b/crates/victory-gpu/src/list/thin/bench.rs
+index a3fa5b4..9cc291e 100644
+--- a/crates/victory-gpu/src/list/thin/bench.rs
++++ b/crates/victory-gpu/src/list/thin/bench.rs
+@@ -672,14 +672,17 @@ fn bench(asked: &Asked, frame: u64, route: Option<f64>) {
+     // Kinds by phase: metered rounds only.
+     let mut kinds_by_phase = vec![Kinds::default(); phases as usize];
+     let mut metered_loops = vec![0u32; phases as usize];
++    // The same at the second thread count (what sharing the cores does to each part).
++    let mut kinds_t2 = vec![Kinds::default(); phases as usize];
++    let mut metered_t2 = vec![0u32; phases as usize];
+     let tprof_was = crate::tprof::on();
+     while round < 8 || (clock0.elapsed() < budget && round < 2000) {
+         let metered = round % 4 == 3;
+         let order: Vec<u32> = if round % 2 == 0 { (0..phases).collect() } else { (0..phases).rev().collect() };
+         // The second thread count (if asked for) in every round that times nothing, before or after by turns.
+         let counts: Vec<usize> = match asked.threads2 {
+-            Some(t2) if !metered && round % 4 == 1 => vec![t2, threads],
+-            Some(t2) if !metered => vec![threads, t2],
++            Some(t2) if round % 8 == 1 || round % 8 == 7 => vec![t2, threads],
++            Some(t2) => vec![threads, t2],
+             _ => vec![threads],
+         };
+         for count in counts {
+@@ -701,9 +704,12 @@ fn bench(asked: &Asked, frame: u64, route: Option<f64>) {
+                 let drawn = crate::draw::drawn().wrapping_sub(drawn0);
+                 let ns = job.ns.iter().map(|a| a.load(Ordering::Relaxed)).collect();
+                 let cycles = job.cycles.iter().map(|a| a.load(Ordering::Relaxed)).collect();
+-                if metered {
++                if metered && count == threads {
+                     kinds_by_phase[phase as usize].add(&held(&job.kinds));
+                     metered_loops[phase as usize] += 1;
++                } else if metered {
++                    kinds_t2[phase as usize].add(&held(&job.kinds));
++                    metered_t2[phase as usize] += 1;
+                 }
+                 loops.push(Loop { round, phase, threads: count, metered, wall_ns, drawn, ns, cycles });
+             }
+@@ -740,6 +746,8 @@ fn bench(asked: &Asked, frame: u64, route: Option<f64>) {
+         frame_kinds: &frame_kinds,
+         kinds_by_phase: &kinds_by_phase,
+         metered_loops: &metered_loops,
++        kinds_t2: &kinds_t2,
++        metered_t2: &metered_t2,
+         tsc_hz,
+         threads,
+         bench_s,
+@@ -797,6 +805,8 @@ struct Report<'a> {
+     frame_kinds: &'a Kinds,
+     kinds_by_phase: &'a [Kinds],
+     metered_loops: &'a [u32],
++    kinds_t2: &'a [Kinds],
++    metered_t2: &'a [u32],
+     tsc_hz: f64,
+     threads: usize,
+     bench_s: f64,
+@@ -1054,6 +1064,42 @@ impl Report<'_> {
+                 }
+             }
+         }
++        // Each part on the second thread count against the base count (timed loops, same phase): what scales badly
++        // (shared locks, atomics, cache lines) costs more a call with more threads.
++        if let Some(t2) = self.threads2 {
++            for phase in 0..self.phases {
++                let (n1, n2) = (self.metered_loops[phase as usize], self.metered_t2[phase as usize]);
++                if n1 == 0 || n2 == 0 {
++                    continue;
++                }
++                let (a, b) = (&self.kinds_by_phase[phase as usize], &self.kinds_t2[phase as usize]);
++                let _ = writeln!(
++                    o,
++                    "SCALING, {} threads against {} (phase {}, {} and {} timed loops): part | us a call at {} | at {} | ratio",
++                    t2,
++                    self.threads,
++                    phase_name(self.names, phase),
++                    n1,
++                    n2,
++                    self.threads,
++                    t2
++                );
++                let mut heavy: Vec<usize> = (0..KINDS).filter(|&i| i != GAP && a.calls[i] > 0 && b.calls[i] > 0).collect();
++                heavy.sort_by(|&x, &y| a.cycles[y].cmp(&a.cycles[x]));
++                for &i in heavy.iter().take(4) {
++                    let per = |k: &Kinds, t: u64| t as f64 / self.tsc_hz * 1e6 / k.calls[i] as f64;
++                    let (u1, u2) = (per(a, a.cycles[i]), per(b, b.cycles[i]));
++                    let _ = writeln!(o, "  {} (whole call) | {:.3} | {:.3} | {:.2}", kind_name(i), u1, u2, u2 / u1);
++                    for p in 0..PARTS {
++                        let (p1, p2) = (per(a, a.pt[i][p]), per(b, b.pt[i][p]));
++                        if p1 < 0.03 {
++                            continue;
++                        }
++                        let _ = writeln!(o, "    {} | {:.3} | {:.3} | {:.2}", crate::tprof::part_name(p), p1, p2, p2 / p1);
++                    }
++                }
++            }
++        }
+         // Lists: the bench against the game, in the game's phase.
+         let phase = self.game_bits.min(self.phases - 1);
+         let med = self.list_median(phase);
+@@ -1188,13 +1234,15 @@ impl Report<'_> {
+     }
+ 
+     fn parts_csv(&self) -> String {
+-        let mut o = String::from("phase,kind,calls_timed,part,us_per_call,count_per_call\n");
++        let mut o = String::from("phase,threads,kind,calls_timed,part,us_per_call,count_per_call\n");
++        let sets = [(self.threads, self.kinds_by_phase), (self.threads2.unwrap_or(0), self.kinds_t2)];
++        for (threads, kinds) in sets {
+         for phase in 0..self.phases {
+-            let k = &self.kinds_by_phase[phase as usize];
++            let k = &kinds[phase as usize];
+             for i in (0..KINDS).filter(|&i| k.calls[i] > 0) {
+                 for p in (0..PARTS).filter(|&p| k.pt[i][p] > 0 || k.pn[i][p] > 0) {
+                     o += &format!(
+-                        "{},{},{},{},{:.4},{:.4}\n",
++                        "{},{threads},{},{},{},{:.4},{:.4}\n",
+                         phase_name(self.names, phase).replace(',', ";"),
+                         kind_name(i),
+                         k.calls[i],
+@@ -1205,6 +1253,7 @@ impl Report<'_> {
+                 }
+             }
+         }
++        }
+         o
+     }
+ 
+diff --git a/crates/victory-gpu/src/shadow.rs b/crates/victory-gpu/src/shadow.rs
+index 12febc7..28694be 100644
+--- a/crates/victory-gpu/src/shadow.rs
++++ b/crates/victory-gpu/src/shadow.rs
+@@ -7999,6 +7999,129 @@ pub(crate) fn peek(address: u64, len: u64) -> Option<Arc<Shadow>> {
+ }
+ 
+ fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
++    // (Engineer TB1, `VICTORY_FIND_NEAR`) The thread's last buffer, by its range: a new address inside it.
++    let near = if any { 0 } else { find_near() };
++    if near != 0
++        && let Some(end) = address.checked_add(len.max(1))
++        && let Some(shadow) = near_found(address, end)
++    {
++        if near == 1 {
++            NEAR_STATS[NEAR_HIT].fetch_add(1, Ordering::Relaxed);
++            return Some(shadow);
++        }
++        // `check`: the whole lookup as well, its answer used; a different one counted.
++        let full = lookup_full(address, len, any, false);
++        let same = full.as_ref().is_some_and(|f| Arc::ptr_eq(f, &shadow));
++        NEAR_STATS[if same { NEAR_SAME } else { NEAR_DIFFERENT }].fetch_add(1, Ordering::Relaxed);
++        if !same {
++            static SAID: AtomicU64 = AtomicU64::new(0);
++            if SAID.fetch_add(1, Ordering::Relaxed) < 20 {
++                tracing::warn!(
++                    address = format_args!("{address:#x}"),
++                    len,
++                    near = format_args!("{:#x}+{:#x}", shadow.start, shadow.len),
++                    full = ?full.as_ref().map(|f| format!("{:#x}+{:#x}", f.start, f.len)),
++                    "find near (VICTORY_FIND_NEAR=check): the thread's last buffer is not what the whole lookup finds"
++                );
++            }
++        }
++        return full;
++    }
++    lookup_full(address, len, any, near != 0)
++}
++
++/// (Engineer TB1, `VICTORY_FIND_NEAR=1|check`, default off; in diagnostics builds `VICTORY_AB` may name it) A thread
++/// remembers the last title buffer [`lookup`] found in the map of buffers ([`BUFFERS`]) by its whole range, with the
++/// start of the next buffer in the map and the map's change count ([`BUFFERS_CHANGED`], as `find_epoch` reads it);
++/// an ask for any range inside that buffer that starts before the next buffer, while the map has not changed, gets
++/// the same copy without the map's lock. The map's own answer for such an ask is that buffer: it takes the buffer
++/// with the greatest start at or below the address whose end covers the range, and no other buffer starts between
++/// the two. Why: [`FOUND`] remembers exact asks, and the per-draw data (placed buffer views, root views) asks a new
++/// address inside the same few buffers draw after draw: each went through the read lock and a walk of the map
++/// (TP1's sampler: `shadow::find/lookup` 10.9 thread-ms a frame). Windows (fine cells) are not remembered.
++/// `check`: every such answer is looked up the whole way too, that answer used, and a difference counted and logged.
++fn find_near() -> u8 {
++    static ENV: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
++    let own = *ENV.get_or_init(|| match std::env::var("VICTORY_FIND_NEAR").as_deref().map(str::trim) {
++        Ok("1") => 1,
++        Ok("check") => 2,
++        _ => 0,
++    });
++    #[cfg(feature = "diagnostics")]
++    {
++        static BIT: std::sync::OnceLock<Option<u32>> = std::sync::OnceLock::new();
++        if let Some(bit) = *BIT.get_or_init(|| crate::ab::bit("VICTORY_FIND_NEAR")) {
++            return if crate::ab::on(bit) { own.max(1) } else { 0 };
++        }
++    }
++    own
++}
++
++/// (`VICTORY_FIND_NEAR`) A thread's last buffer: its start and end, the next buffer's start, the map's change count,
++/// the copy.
++struct Near {
++    start: u64,
++    end: u64,
++    next: u64,
++    changed: u64,
++    shadow: std::sync::Weak<Shadow>,
++}
++
++thread_local! {
++    static NEAR: std::cell::RefCell<Near> = const {
++        std::cell::RefCell::new(Near { start: 0, end: 0, next: 0, changed: 0, shadow: std::sync::Weak::new() })
++    };
++}
++
++/// (`VICTORY_FIND_NEAR`) Since the start: answers from the thread's last buffer, and with `check` the same and
++/// different ones.
++pub(crate) static NEAR_STATS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
++const NEAR_HIT: usize = 0;
++const NEAR_SAME: usize = 1;
++const NEAR_DIFFERENT: usize = 2;
++
++/// (`VICTORY_FIND_NEAR`) The thread's last buffer, if `[address, end)` lies in it before the next buffer and the map
++/// has not changed since (checked again after the copy is taken, as [`found`] does).
++fn near_found(address: u64, end: u64) -> Option<Arc<Shadow>> {
++    let changed = BUFFERS_CHANGED.load(Ordering::SeqCst);
++    let shadow = NEAR.with(|n| {
++        let n = n.borrow();
++        (n.changed == changed && n.start <= address && end <= n.end && address < n.next).then(|| n.shadow.upgrade()).flatten()
++    })?;
++    std::sync::atomic::fence(Ordering::SeqCst);
++    (BUFFERS_CHANGED.load(Ordering::SeqCst) == changed).then_some(shadow)
++}
++
++/// (`VICTORY_FIND_NEAR`) Remembers the buffer at `key` (ending at `end`) found in `map` while `changed` was the count.
++fn near_remember(map: &BTreeMap<(u64, usize), Entry>, key: (u64, usize), end: u64, changed: u64, shadow: &Arc<Shadow>) {
++    use std::ops::Bound::{Excluded, Unbounded};
++    let next = map.range((Excluded(key), Unbounded)).next().map_or(u64::MAX, |(k, _)| k.0);
++    NEAR.with(|n| {
++        *n.borrow_mut() = Near { start: key.0, end, next, changed, shadow: Arc::downgrade(shadow) };
++    });
++}
++
++/// (`VICTORY_FIND_NEAR`) For the frame-rate line: per frame since the last line.
++pub(crate) fn near_line(frames: f64) {
++    static LAST: Mutex<[u64; 3]> = Mutex::new([0; 3]);
++    let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
++    if find_near() == 0 && last[NEAR_HIT] == 0 && last[NEAR_SAME] == 0 {
++        return;
++    }
++    let now: [u64; 3] = NEAR_STATS.each_ref().map(|c| c.load(Ordering::Relaxed));
++    let d: [f64; 3] = std::array::from_fn(|i| now[i].saturating_sub(last[i]) as f64 / frames.max(1.0));
++    *last = now;
++    tracing::info!(
++        "find near (VICTORY_FIND_NEAR={}) per frame: answers from the thread's last buffer {:.0}; check: same {:.0}, DIFFERENT {} since the start",
++        find_near(),
++        d[NEAR_HIT],
++        d[NEAR_SAME],
++        now[NEAR_DIFFERENT]
++    );
++}
++
++/// [`lookup`] the whole way; `near`: the buffer found in the map is remembered for [`near_found`].
++fn lookup_full(address: u64, len: u64, any: bool, near: bool) -> Option<Arc<Shadow>> {
+     let quick = quick_find();
+     if quick && let Some(shadow) = found(address, len) {
+         return Some(shadow);
+@@ -8008,11 +8131,15 @@ fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
+         let map = buffers_read();
+         match map.range(..=(address, usize::MAX)).rev().take(64).find(|(_, e)| e.end >= end) {
+             // The copy is made already (nearly always).
+-            Some((_, Entry { shadow: Some(shadow), .. })) => {
++            Some((&key, Entry { shadow: Some(shadow), end: buffer_end })) => {
+                 if quick {
+                     // (Nobody changes the map while this lock is held.)
+                     remember(address, len, BUFFERS_CHANGED.load(Ordering::SeqCst), shadow);
+                 }
++                // (Engineer TB1, `VICTORY_FIND_NEAR`) And the buffer, for the thread's next ask inside it.
++                if near {
++                    near_remember(&map, key, *buffer_end, BUFFERS_CHANGED.load(Ordering::SeqCst), shadow);
++                }
+                 return Some(shadow.clone());
+             }
+             Some((&key, entry)) => Some((key, entry.end - key.0)),
+diff --git a/crates/victory-gpu/src/tprof.rs b/crates/victory-gpu/src/tprof.rs
+index 68ad44a..70ed789 100644
+--- a/crates/victory-gpu/src/tprof.rs
++++ b/crates/victory-gpu/src/tprof.rs
+@@ -35,7 +35,7 @@ pub(crate) const GAP: usize = 70;
+ pub(crate) const BOOK: usize = 71;
+ 
+ /// Parts inside calls ([`part`]), named in [`PART_NAMES`].
+-pub(crate) const PARTS: usize = 52;
++pub(crate) const PARTS: usize = 64;
+ pub(crate) const P_BIND: usize = 0; // + 0..7: copystep::BindSplit's parts
+ pub(crate) const P_BIND_N: usize = 7;
+ pub(crate) const P_EI: usize = 8; // + 0..7: copystep::EiSplit's parts
+@@ -63,6 +63,36 @@ pub(crate) const P_HEAP_PASS: usize = 46;
+ pub(crate) const P_PIPE_WAIT: usize = 47;
+ /// `host::aside::Coming::wait`: a list's close waits for the heap's views found beside it.
+ pub(crate) const P_ASIDE_WAIT: usize = 48;
++/// (Engineer TB1) Inside one new slot of a table: the title's record read (`descriptor::record_at`).
++pub(crate) const P_SLOT_RECORD: usize = 49;
++/// (Engineer TB1) `HostHeap::make_listed_in`: the list's views looked up (thread-local map).
++pub(crate) const P_ML_LOOKUP: usize = 50;
++/// (Engineer TB1) `make_listed_in`: a view the list had not made yet, made in the thread's heap (`view_at`, `make_twinned`).
++pub(crate) const P_ML_MISS: usize = 51;
++/// (Engineer TB1) `make_listed_in`: the descriptor copies into the slot (and its raw twin).
++pub(crate) const P_ML_COPY: usize = 52;
++/// (Engineer TB1) `make_listed_in`: the twin flag, the stride word, the holds.
++pub(crate) const P_ML_REST: usize = 53;
++/// (Engineer TB1) `HostHeap::dynamic`: a new table's run of dynamic slots taken (one lock for all threads, a search).
++pub(crate) const P_DYNAMIC: usize = 54;
++/// (Engineer TB1) `HostHeap::make_at`: the view made (`make_twinned`, a null view).
++pub(crate) const P_AT_VIEW: usize = 55;
++/// (Engineer TB1) `make_at`: copied to the slot, its twin, the stride word, the slot's hold (a lock, AddRef/Release).
++pub(crate) const P_AT_REST: usize = 56;
++/// (Engineer TB1) `draw::readable`, per entry made readable: the placed texture looked up (and the texture meter).
++pub(crate) const P_RD_PLACED: usize = 57;
++/// (Engineer TB1) `readable`: a buffer view's range (its host copy found, refresh queued, writes declared).
++pub(crate) const P_RD_BUFFER: usize = 58;
++/// (Engineer TB1) `readable`: an aliased texture's copy, and the host copy looked up.
++pub(crate) const P_RD_LOOKUP: usize = 59;
++/// (Engineer TB1) `readable`: the texture's upload checked (`texture::upload_from`).
++pub(crate) const P_RD_UPLOAD: usize = 60;
++/// (Engineer TB1) `readable`: the depth twin and the read (or unordered) state (`ensure_state`).
++pub(crate) const P_RD_STATE: usize = 61;
++/// (Engineer TB1, `VICTORY_VIEW_KEEP`) Counts: a view's first use in a list taken from the thread's kept descriptor.
++pub(crate) const P_KV_HIT: usize = 62;
++/// (Engineer TB1, `VICTORY_VIEW_KEEP`) Counts: a view's first use in a list made (and kept for later lists).
++pub(crate) const P_KV_MADE: usize = 63;
+ 
+ const PART_NAMES: [&str; PARTS] = [
+     "bind: early textures (picked by index)",
+@@ -114,9 +144,21 @@ const PART_NAMES: [&str; PARTS] = [
+     "the heap pass, whole (buffer views begun + its textures)",
+     "PIPELINE WAIT: a draw waits for a pipeline being made",
+     "a list's close waits for the heap's views (aside)",
+-    "",
+-    "",
+-    "",
++    "slot: the title's record read (record_at)",
++    "make_listed: the list's views looked up",
++    "make_listed: a view made for the list (miss)",
++    "make_listed: descriptor copies (slot and twin)",
++    "make_listed: twin flag, stride word, holds",
++    "tables: dynamic slots taken (lock and search)",
++    "make_at: the view made",
++    "make_at: copy to the slot, twin, stride, hold",
++    "readable: placed texture looked up (and meter)",
++    "readable: a buffer view's range (refresh, writes)",
++    "readable: alias and host copy looked up",
++    "readable: the texture's upload checked",
++    "readable: depth twin and the read state",
++    "(kept views: first uses in a list taken from the thread's kept descriptors)",
++    "(kept views: first uses in a list made and kept)",
+ ];
+ 
+ /// Times a part from its making to its drop ([`part`], counted once).

@@ -112,3 +112,10 @@ Work that has passed its own checks on separate branches but is not merged, so i
 ## Licence
 
 GPL-3.0-or-later; see `source/LICENSE`. Third-party notices are in the source files that carry them.
+
+## Findings and work in progress (added 2026-12-04)
+
+- `FINDINGS-FOR-OTHERS.md`: what we measured on the Series X profile, what causes the stutters, and what did not work.
+- `work-in-progress/`: our notes, tools, source snapshots and patches for work that is **not** in the published program and has not passed its checks. See its README.
+
+The published program is unchanged.

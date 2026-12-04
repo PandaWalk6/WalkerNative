@@ -1,0 +1,2495 @@
+diff --git a/apps/victory/src/main.rs b/apps/victory/src/main.rs
+index bbb4af7..6d2a7fd 100644
+--- a/apps/victory/src/main.rs
++++ b/apps/victory/src/main.rs
+@@ -133,6 +133,10 @@ enum Command {
+         /// (What the storing processes are given.)
+         #[arg(long, hide = true)]
+         store_these: Option<String>,
++        /// (PW1) Only the pipelines runs on this console created (`series-x`, `series-s`: `created-<console>.txt`,
++        /// written by runs with VICTORY_PIPELINE_STORE=1): the used ones first, then those created in play.
++        #[arg(long)]
++        created: Option<String>,
+     },
+     /// Prepare, map and bind a title executable; with --execute, run it.
+     Run {
+@@ -222,8 +226,8 @@ fn main() -> Result<()> {
+         }
+         Command::Shaders { paths, jobs } => translate::precompile(paths, jobs),
+         #[cfg(windows)]
+-        Command::Warm { jobs, limit, again, used, these, store, store_these } => {
+-            warm::run(jobs, limit, again, used, these, store, store_these)
++        Command::Warm { jobs, limit, again, used, these, store, store_these, created } => {
++            warm::run(jobs, limit, again, used, these, store, store_these, created)
+         }
+         Command::Run {
+             exe,
+diff --git a/apps/victory/src/warm.rs b/apps/victory/src/warm.rs
+index 1a0f603..6d32197 100644
+--- a/apps/victory/src/warm.rs
++++ b/apps/victory/src/warm.rs
+@@ -38,6 +38,7 @@ pub fn run(
+     these: Option<String>,
+     store: bool,
+     store_these: Option<String>,
++    created: Option<String>,
+ ) -> Result<()> {
+     let dir = folder()?;
+     if let Some(these) = these {
+@@ -65,14 +66,30 @@ pub fn run(
+     let bad: HashSet<&str> = bad.lines().filter_map(|l| l.split(' ').next()).collect();
+     let early = std::fs::read_to_string(dir.join("early-pipelines.txt")).unwrap_or_default();
+     let early: HashSet<&str> = early.lines().collect();
+-    // Those earlier runs drew with first, the others in no order (by key).
++    // (PW1) `--created <console>`: only the pipelines runs on that console created (`created-<console>.txt`, written by
++    // runs with VICTORY_PIPELINE_STORE=1), those created in play next after the used ones.
++    let (created_text, in_play_text) = match &created {
++        Some(console) => {
++            let file = dir.join(format!("created-{console}.txt"));
++            let text = std::fs::read_to_string(&file)
++                .with_context(|| format!("{}: none yet (a run with VICTORY_PIPELINE_STORE=1 writes it)", file.display()))?;
++            (text, std::fs::read_to_string(dir.join(format!("created-in-play-{console}.txt"))).unwrap_or_default())
++        }
++        None => (String::new(), String::new()),
++    };
++    let created_set: Option<HashSet<&str>> = created.as_ref().map(|_| created_text.lines().collect());
++    let in_play: HashSet<&str> = in_play_text.lines().collect();
++    // Those earlier runs drew with first, then those created in play, the others by key.
+     let mut all: Vec<usize> = (0..keys.len())
+         .filter(|&n| {
+             let key = keys[n].as_str();
+-            (again || !done.contains(key)) && !bad.contains(key) && (!used || early.contains(key))
++            (again || !done.contains(key))
++                && !bad.contains(key)
++                && (!used || early.contains(key))
++                && created_set.as_ref().is_none_or(|set| set.contains(key))
+         })
+         .collect();
+-    all.sort_by_key(|&n| (!early.contains(keys[n].as_str()), &keys[n]));
++    all.sort_by_key(|&n| (!early.contains(keys[n].as_str()), !in_play.contains(keys[n].as_str()), &keys[n]));
+     all.truncate(limit.unwrap_or(usize::MAX));
+     let cores = std::thread::available_parallelism().map_or(4, |n| n.get());
+     let jobs = jobs.unwrap_or(cores * 2 / 3).max(1);
+@@ -85,7 +102,7 @@ pub fn run(
+     );
+     let chunks: Vec<&[usize]> = all.chunks(AT_ONCE).collect();
+     let next = AtomicUsize::new(0);
+-    let state = Mutex::new((Vec::<f64>::new(), 0usize, 0usize));
++    let state = Mutex::new((Vec::<f64>::new(), 0usize, 0usize, 0usize));
+     let done_out = Mutex::new(std::fs::OpenOptions::new().create(true).append(true).open(&done_file)?);
+     // (Read back by the runs: these are made beside the others, not before.)
+     let slow_out = Mutex::new(std::fs::OpenOptions::new().create(true).append(true).open(dir.join("slow-pipelines.txt"))?);
+@@ -108,7 +125,13 @@ pub fn run(
+                                 println!("{count} of {}, {:.0} s", all.len(), began.elapsed().as_secs_f64());
+                             }
+                             drop(state);
+-                            let _ = writeln!(lock(&done_out), "{fingerprint} {}", keys[n]);
++                            // (PW1, the outside review of 2026-12-04) One without a host pipeline is not done: it is
++                            // listed with the bad ones, by name, so the ledger tells it apart from the made ones.
++                            if there {
++                                let _ = writeln!(lock(&done_out), "{fingerprint} {}", keys[n]);
++                            } else {
++                                let _ = writeln!(lock(&bad_out), "{} no host pipeline ({fingerprint})", keys[n]);
++                            }
+                         });
+                         rest = &rest[made.min(rest.len())..];
+                         match (ended, rest.split_first()) {
+@@ -119,6 +142,12 @@ pub fn run(
+                                 lock(&state).2 += 1;
+                                 rest = after;
+                             }
++                            // (PW1) A process that ended well without telling of some: neither done nor bad, counted
++                            // (the next warm takes them again).
++                            (None, Some(_)) => {
++                                lock(&state).3 += rest.len();
++                                break;
++                            }
+                             _ => break,
+                         }
+                     }
+@@ -126,12 +155,13 @@ pub fn run(
+             });
+         }
+     });
+-    let (mut times, refused, crashed) = state.into_inner().unwrap_or_else(|e| e.into_inner());
++    let (mut times, refused, crashed, untold) = state.into_inner().unwrap_or_else(|e| e.into_inner());
+     times.sort_by(f64::total_cmp);
+     let at = |q: f64| times.get((times.len() as f64 * q) as usize).copied().unwrap_or(0.0);
+     println!(
+-        "{} made in {:.0} s ({refused} have no host pipeline, {crashed} ended their process); ms each: median {:.1}, p90 {:.1}, p99 {:.1}, most {:.0}, sum {:.0} s",
++        "{} of {} told of in {:.0} s ({refused} have no host pipeline: listed in warm-bad.txt; {crashed} ended their process; {untold} not told of by a process that ended well: left for the next warm); ms each: median {:.1}, p90 {:.1}, p99 {:.1}, most {:.0}, sum {:.0} s",
+         times.len(),
++        all.len(),
+         began.elapsed().as_secs_f64(),
+         at(0.5),
+         at(0.9),
+@@ -249,8 +279,9 @@ fn child(flag: &str, these: &[usize], mut each: impl FnMut(usize, f64, bool)) ->
+             .creation_flags(IDLE_PRIORITY_CLASS)
+             .spawn()
+     });
+-    let Ok(mut process) = spawned else { return (these.len(), None) };
+-    let Some(out) = process.stdout.take() else { return (these.len(), None) };
++    // (PW1) A process not started made none (they are left for the next warm, counted, not passed over as made).
++    let Ok(mut process) = spawned else { return (0, None) };
++    let Some(out) = process.stdout.take() else { return (0, None) };
+     let process = Mutex::new(process);
+     let (heard, over) = (Mutex::new(Instant::now()), AtomicBool::new(false));
+     let hung = AtomicBool::new(false);
+@@ -282,7 +313,8 @@ fn child(flag: &str, these: &[usize], mut each: impl FnMut(usize, f64, bool)) ->
+     let status = lock(&process).wait();
+     let well = status.as_ref().is_ok_and(|s| s.success());
+     if well {
+-        return (these.len(), None);
++        // (PW1) Those it told of: one it did not tell of is not counted as made.
++        return (made, None);
+     }
+     let why = if hung.load(Ordering::Relaxed) {
+         format!("hung for {} s", LONGEST.as_secs())
+diff --git a/crates/victory-gpu/src/capture.rs b/crates/victory-gpu/src/capture.rs
+index 7362420..77d0868 100644
+--- a/crates/victory-gpu/src/capture.rs
++++ b/crates/victory-gpu/src/capture.rs
+@@ -243,7 +243,24 @@ pub(crate) fn wanted(n: u64) -> bool {
+     // run, so single frames cannot be compared between runs).
+     let first = WORLD.load(std::sync::atomic::Ordering::Relaxed);
+     let in_world = world_on() && first != u64::MAX && n > first && (n - first).is_multiple_of(8);
+-    folder().is_some() && (n.is_power_of_two() || listed(n) || before_world || in_world)
++    folder().is_some() && (n.is_power_of_two() || listed(n) || before_world || in_world || asked(n))
++}
++
++/// (PW1) Frames asked for while the run goes ([`ask`]): saved like listed ones, without their draws traced.
++static ASKED: std::sync::Mutex<Vec<u64>> = std::sync::Mutex::new(Vec::new());
++
++/// (PW1) Saves frame `n` (a present's number, as [`wanted`] counts them) too, if a capture folder is set.
++#[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
++pub(crate) fn ask(n: u64) {
++    let mut asked = ASKED.lock().unwrap_or_else(|e| e.into_inner());
++    if !asked.contains(&n) && asked.len() < 4096 {
++        asked.push(n);
++    }
++}
++
++fn asked(n: u64) -> bool {
++    let asked = ASKED.lock().unwrap_or_else(|e| e.into_inner());
++    !asked.is_empty() && asked.contains(&n)
+ }
+ 
+ /// Saves 8-bit RGBA or BGRA rows (`pitch` bytes apart) as frame `n`.
+diff --git a/crates/victory-gpu/src/descriptor/host.rs b/crates/victory-gpu/src/descriptor/host.rs
+index b86ba10..a0b6594 100644
+--- a/crates/victory-gpu/src/descriptor/host.rs
++++ b/crates/victory-gpu/src/descriptor/host.rs
+@@ -1187,9 +1187,29 @@ pub(crate) struct TextureQueue {
+     /// (`VICTORY_QUEUE_MARKS`) What `slots` holds, for reading without the
+     /// lock (the host heap keeps the same; none in tests made without one).
+     marks: std::sync::Arc<QueueMarks>,
++    /// (PW1, from the outside review of 2026-12-04) The last bake pass on
++    /// this queue that served every slot due when it took them: the write
++    /// count it took them at plus one, and the title frame (0: none). It was
++    /// one static for all heaps, set from the count read at the END of the
++    /// pass: a slot written meanwhile counted as served, and a heap with the
++    /// same count as another's served one skipped its pass.
++    bake_served: (u64, u64),
+ }
+ 
+ impl TextureQueue {
++    /// A bake pass that took the due slots at write count `writes` in
++    /// `frame` served them all; `None`: it did not, or another pass ran.
++    fn bake_served(&mut self, served: Option<(u64, u64)>) {
++        self.bake_served = served.map_or((0, 0), |(writes, frame)| (writes + 1, frame));
++    }
++
++    /// Whether a bake in `frame` needs a pass: a slot was written or made due
++    /// anew since the last bake pass that served all it took, that pass was
++    /// in another frame (a slot due later may be due now), or none did.
++    fn bake_pass_needed(&self, frame: u64) -> bool {
++        self.bake_served != (self.writes + 1, frame)
++    }
++
+     /// An empty queue whose marks are `marks`.
+     fn with_marks(marks: std::sync::Arc<QueueMarks>) -> Self {
+         TextureQueue { marks, ..Default::default() }
+@@ -2167,21 +2187,38 @@ impl HostHeap {
+     /// with its write number, in the order to serve them
+     /// ([`TextureQueue::due`]), and the queue's counts
+     /// ([`TextureQueue::census`]).
+-    pub(crate) fn texture_slots_due(&self, frame: u64, max: usize) -> (Vec<(u32, u64)>, [u64; 5]) {
++    /// And (PW1) the queue's write count, read under the same lock as the
++    /// due slots: what a bake pass that serves them all has served
++    /// ([`HostHeap::texture_bake_served`]).
++    pub(crate) fn texture_slots_due(&self, frame: u64, max: usize) -> (Vec<(u32, u64)>, [u64; 5], u64) {
+         if queue_marks() {
+-            let (due, census) = self.queue().due_and_census(frame);
+-            return (if max == 0 { Vec::new() } else { due.order(max) }, census);
++            let textures = self.queue();
++            let writes = textures.writes;
++            let (due, census) = textures.due_and_census(frame);
++            drop(textures);
++            return (if max == 0 { Vec::new() } else { due.order(max) }, census, writes);
+         }
+         let textures = self.queue();
+-        (if max == 0 { Vec::new() } else { textures.due(frame, max) }, textures.census(frame))
++        (if max == 0 { Vec::new() } else { textures.due(frame, max) }, textures.census(frame), textures.writes)
+     }
+ 
+-    /// A number that changes when a slot is written or made due anew, and
+-    /// whether memory was noted since a pass last took the notes.
+-    pub(crate) fn texture_news(&self) -> (u64, bool) {
+-        let writes = self.queue().writes;
++    /// Whether memory was noted since a pass last took the notes.
++    fn texture_notes(&self) -> bool {
+         let noted = |ranges: &Mutex<Vec<(u64, u64)>>| !ranges.lock().unwrap_or_else(|e| e.into_inner()).is_empty();
+-        (writes, noted(&REMAPPED) || noted(&PAGE_WRITTEN) || noted(&BAKE_PAGE_WRITTEN))
++        noted(&REMAPPED) || noted(&PAGE_WRITTEN) || noted(&BAKE_PAGE_WRITTEN)
++    }
++
++    /// (PW1) Whether a bake in `frame` needs a pass over this heap's due
++    /// slots ([`TextureQueue::bake_pass_needed`]), or memory was noted.
++    pub(crate) fn bake_pass_needed(&self, frame: u64) -> bool {
++        self.queue().bake_pass_needed(frame) || self.texture_notes()
++    }
++
++    /// (PW1) A bake pass over this heap served every slot it took at the
++    /// write count and frame `served` ([`HostHeap::texture_slots_due`]);
++    /// `None`: it did not, or another pass ran.
++    pub(crate) fn texture_bake_served(&self, served: Option<(u64, u64)>) {
++        self.queue().bake_served(served);
+     }
+ 
+     /// Every title slot of the queue that is due at `frame`, and whether
+@@ -6087,6 +6124,52 @@ mod tests {
+     /// slot whose memory is not there is looked at again after
+     /// 1, 2, 4 frames up to the limit; and what the pass reports about a
+     /// slot written again meanwhile is dropped.
++    /// (PW1, from the outside review of 2026-12-04) A bake pass counts as
++    /// served only the write count it took its due slots at, on its own
++    /// heap: a slot written by another thread while the pass ran, a heap
++    /// with the same count, and a slot due only in a later frame all get a
++    /// pass at the next bake.
++    #[test]
++    fn a_bake_pass_counts_as_served_only_what_it_took_on_its_own_heap() {
++        use std::sync::{Arc, Mutex};
++        let a = Arc::new(Mutex::new(TextureQueue::default()));
++        let mut b = TextureQueue::default();
++        a.lock().unwrap().written(1, 10, 10, false);
++        b.written(7, 10, 10, false);
++        // The pass over heap A takes its due slots and the count under one lock.
++        let (taken, writes) = {
++            let q = a.lock().unwrap();
++            (q.due(10, 100), q.writes)
++        };
++        assert_eq!(taken.iter().map(|d| d.0).collect::<Vec<_>>(), [1]);
++        // While it runs, another thread writes a view into slot 2 of heap A.
++        let other = a.clone();
++        std::thread::spawn(move || other.lock().unwrap().written(2, 10, 10, false)).join().unwrap();
++        // The pass served all it took; slot 2 was not among them: the next bake of the frame looks again.
++        a.lock().unwrap().bake_served(Some((writes, 10)));
++        assert!(a.lock().unwrap().bake_pass_needed(10));
++        // Heap B has the count heap A's pass took, and no pass served it.
++        assert_eq!(b.writes, writes);
++        assert!(b.bake_pass_needed(10));
++        let mut q = a.lock().unwrap();
++        // A pass that took all there is: the frame's next bake needs none, until a write.
++        let writes = q.writes;
++        q.bake_served(Some((writes, 10)));
++        assert!(!q.bake_pass_needed(10));
++        q.written(4, 10, 10, false);
++        assert!(q.bake_pass_needed(10));
++        // A pass that did not serve all (or a pass that is not a bake's) leaves none served.
++        q.bake_served(None);
++        assert!(q.bake_pass_needed(10));
++        // A slot written due only from frame 14 is taken by no pass of frame 10; it is due then without a write.
++        q.written(3, 10, 14, false);
++        let writes = q.writes;
++        assert!(q.due(10, 100).iter().all(|d| d.0 != 3));
++        q.bake_served(Some((writes, 10)));
++        assert!(!q.bake_pass_needed(10));
++        assert!(q.bake_pass_needed(14));
++    }
++
+     #[test]
+     fn the_texture_queue_serves_the_newest_writes_first() {
+         let mut q = TextureQueue::default();
+diff --git a/crates/victory-gpu/src/draw.rs b/crates/victory-gpu/src/draw.rs
+index 1c84597..aeb32e3 100644
+--- a/crates/victory-gpu/src/draw.rs
++++ b/crates/victory-gpu/src/draw.rs
+@@ -277,10 +277,16 @@ fn recheck_soon() -> bool {
+ /// look reads 48 KiB, and a frame bakes up to sixteen times).
+ const BAKE_AHEAD: [u64; 2] = [12, 2];
+ 
+-/// What [`crate::descriptor::host::HostHeap::texture_news`] said when the
+-/// pass before a bake last served all there was, plus one (0: it did not):
+-/// until something is new, the next bakes of the frame need no pass.
+-static BAKE_SERVED: AtomicU64 = AtomicU64::new(0);
++thread_local! {
++    /// (PW1, from the outside review of 2026-12-04) The write count and the
++    /// frame this thread's bake pass took its due slots at (read under the
++    /// queue's lock with them): what the pass served if it served them all,
++    /// kept with the heap ([`crate::descriptor::host::HostHeap::texture_bake_served`]);
++    /// until something is new there, the next bakes of the frame need no
++    /// pass. (It was one static for all heaps, set from the count read after
++    /// the pass: a slot written during the pass counted as served.)
++    static BAKE_DUE: std::cell::Cell<Option<(u64, u64)>> = const { std::cell::Cell::new(None) };
++}
+ 
+ /// Free-threaded wrapper around a reusable upload-only [`HostList`] protected
+ /// by [`BAKE_UPLOAD`]. D3D12 command allocators, lists, and retained COM
+@@ -5357,6 +5363,10 @@ impl State {
+             return;
+         };
+         if is_bake {
++            // (PW1) No draw near a bake is cut short by the draws' safety net; one line per bake draw.
++            crate::pipeline::bake_seen();
++            #[cfg(feature = "diagnostics")]
++            crate::pipeline::tell_bake(&p.name);
+             let began = std::time::Instant::now();
+             // (Engineer TP1, `VICTORY_TPROF=1`) A row of its own (stutter-causes.md).
+             #[cfg(feature = "diagnostics")]
+@@ -5379,13 +5389,7 @@ impl State {
+                 crate::texture::BAKING.set(exact);
+                 self.flush_for_bake(bake_list, host, Some(&mut sync));
+                 let left = bake_ms.saturating_sub(BAKED_MS.load(Ordering::Relaxed));
+-                let run_pass = left > 0
+-                    && (first
+-                        || !exact
+-                        || {
+-                            let (writes, noted) = host.texture_news();
+-                            noted || BAKE_SERVED.load(Ordering::Relaxed) != writes + 1
+-                        });
++                let run_pass = left > 0 && (first || !exact || host.bake_pass_needed(frame));
+                 let mut served = false;
+                 if run_pass {
+                     let n = EARLY_TEXTURE_PASSES[1].fetch_add(1, Ordering::Relaxed) + 1;
+@@ -5400,7 +5404,8 @@ impl State {
+                             "a draw of the title's decoration bake: textures picked by index are uploaded synchronously first (VICTORY_BAKE_TEXTURES_MS=0: not)"
+                         );
+                     }
+-                    BAKE_SERVED.store(0, Ordering::Relaxed);
++                    host.texture_bake_served(None);
++                    BAKE_DUE.set(None);
+                     PASS_BUDGET.set(Some((left, 2 << 30, true)));
+                     served = self.heap_textures(bake_list, heap, host, Some(&mut sync));
+                     PASS_BUDGET.set(None);
+@@ -5420,8 +5425,9 @@ impl State {
+                 host.texture_views_remade();
+                 host.texture_slots_flip();
+                 drop(sync.keep);
++                // Only what the pass took: a slot written during it is in a later count.
+                 if run_pass && served && exact {
+-                    BAKE_SERVED.store(host.texture_news().0 + 1, Ordering::Relaxed);
++                    host.texture_bake_served(BAKE_DUE.take());
+                 }
+                 BAKED_MS.fetch_add(began.elapsed().as_millis() as u64, Ordering::Relaxed);
+                 return;
+@@ -5434,11 +5440,8 @@ impl State {
+             if left == 0 {
+                 return;
+             }
+-            if !first && exact {
+-                let (writes, noted) = host.texture_news();
+-                if !noted && BAKE_SERVED.load(Ordering::Relaxed) == writes + 1 {
+-                    return;
+-                }
++            if !first && exact && !host.bake_pass_needed(frame) {
++                return;
+             }
+             EARLY_TEXTURE_PASSES[1].fetch_add(1, Ordering::Relaxed);
+             PASS_BUDGET.set(Some((left, 2 << 30, true)));
+@@ -5641,14 +5644,16 @@ impl State {
+             host.texture_slots_waiting(frame);
+         }
+         let required = PASS_BUDGET.get().is_some_and(|(_, _, bake)| bake);
+-        let (mut due, census) = host.texture_slots_due(frame, if baking { 1 << 16 } else { 4096 });
++        let (mut due, census, writes) = host.texture_slots_due(frame, if baking { 1 << 16 } else { 4096 });
++        // (PW1) What a bake pass that serves all it takes has served: the count with the due slots, not after.
++        BAKE_DUE.set(baking.then_some((writes, frame)));
+         // (Those that are due later after all that are due.)
+         let on_time = due.len();
+         if baking {
+             let known: std::collections::HashSet<u32> = due.iter().map(|&(index, _)| index).collect();
+             static AHEAD: AtomicU64 = AtomicU64::new(u64::MAX);
+             let again = AHEAD.swap(frame, Ordering::Relaxed) == frame;
+-            let (ahead, _) = host.texture_slots_due(frame + BAKE_AHEAD[usize::from(again)], 1 << 16);
++            let (ahead, _, _) = host.texture_slots_due(frame + BAKE_AHEAD[usize::from(again)], 1 << 16);
+             due.extend(ahead.into_iter().filter(|(index, _)| !known.contains(index)));
+         }
+         HEAP_TEXTURES_WAITING.store(census[0], Ordering::Relaxed);
+@@ -5715,7 +5720,7 @@ impl State {
+ 
+         let began = std::time::Instant::now();
+         if sync.is_none() {
+-            BAKE_SERVED.store(0, Ordering::Relaxed);
++            host.texture_bake_served(None);
+         }
+         let mut served = true;
+         split.lap(crate::tex_ahead::UPKEEP);
+@@ -6181,7 +6186,7 @@ impl State {
+         }
+         split.lap(crate::tex_ahead::TAIL);
+         if sync.is_none() && baking && served {
+-            BAKE_SERVED.store(host.texture_news().0 + 1, Ordering::Relaxed);
++            host.texture_bake_served(BAKE_DUE.take());
+         }
+         let pass = match PASS_BUDGET.get() {
+             None => "heap pass",
+diff --git a/crates/victory-gpu/src/host.rs b/crates/victory-gpu/src/host.rs
+index 48c7e6b..70905ec 100644
+--- a/crates/victory-gpu/src/host.rs
++++ b/crates/victory-gpu/src/host.rs
+@@ -12207,6 +12207,8 @@ impl Meter {
+         let frame_draws = drawn.saturating_sub(self.previous_present_drawn);
+         self.previous_present_drawn = drawn;
+         crate::frame::PRESENTED_DRAWS.store(frame_draws.min(u64::from(u32::MAX)) as u32, Ordering::Relaxed);
++        // (PW1) The pipelines' count of presents (`VICTORY_PIPELINE_FRAME_MS`) and of play.
++        crate::pipeline::presented_frame(frame_draws);
+         self.frames += 1;
+         #[cfg(feature = "diagnostics")]
+         {
+@@ -12505,8 +12507,12 @@ impl Meter {
+                     per_frame(6) / 1e3
+                 );
+             }
++            // (PW1) While the start-up gate (VICTORY_PIPELINE_GATE) holds the world's frames they are not play: the line
++            // names them as held, so a reader that counts play from the first line of the world (play-3070's scene and
++            // its score) starts at the gate's opening (lead, 2026-12-04). Without the gate the line is as before.
++            let held = if crate::pipeline::gate_holding() { " (held by the start-up gate, not play)" } else { "" };
+             tracing::info!(
+-                "{fps:.1} fps, {ms:.1} ms/frame ({cpu:.1} preparing: copies {copy_ms:.1} ms \
++                "{fps:.1} fps{held}, {ms:.1} ms/frame ({cpu:.1} preparing: copies {copy_ms:.1} ms \
+                  {copy_mb:.1} MB, textures {texture_ms:.1} ms {texture_mb:.1} MB; {gpu:.1} on the \
+                  GPU; {back_ms:.1} copying back {back_mb:.1} MB), {draws:.0} draws/frame, \
+                  dropped {dropped:.0} without a host pipeline ({making} being made) and \
+diff --git a/crates/victory-gpu/src/list/thin.rs b/crates/victory-gpu/src/list/thin.rs
+index e44d05b..8426ac9 100644
+--- a/crates/victory-gpu/src/list/thin.rs
++++ b/crates/victory-gpu/src/list/thin.rs
+@@ -1748,6 +1748,12 @@ const RECORD: usize = size_of::<RtvRecord>().div_ceil(8);
+ /// (Round 23, `VICTORY_THIN_BAKE`; foxhound v0.8 `list/thin.rs:683-687`) Before it is written down: the bind is the
+ /// first call translated at the call, or the first written down again ([`in_order`]).
+ extern "system" fn set_pipeline(this: This, pipeline: This) {
++    // (PW1) A decoration bake's bind, at the title's call (ahead of the translation of its list and of the lists that
++    // feed it): no draw is cut short by the draws' safety net near it (`pipeline::make::bake_seen`).
++    #[cfg(windows)]
++    if !pipeline.is_null() && crate::pipeline::draws_safety_net() && crate::draw::bake_pipeline(pipeline) {
++        crate::pipeline::bake_seen();
++    }
+     front(this).bound(bakes(pipeline));
+     put_pipeline(this, pipeline);
+ }
+diff --git a/crates/victory-gpu/src/pipeline.rs b/crates/victory-gpu/src/pipeline.rs
+index 3047063..3d96458 100644
+--- a/crates/victory-gpu/src/pipeline.rs
++++ b/crates/victory-gpu/src/pipeline.rs
+@@ -162,7 +162,10 @@ impl Shader {
+     pub(crate) fn translated(&self) -> Option<&Translated> {
+         self.translated
+             .get_or_init(|| {
++                // (PW1) The time this thread spends translating, for a pipeline's account (`make::Follow`).
++                let began = std::time::Instant::now();
+                 let done = translate(&self.container);
++                TRANSLATE_US.with(|t| t.set(t.get() + began.elapsed().as_micros() as u64));
+                 // `VICTORY_SHADER_SAVE=<dir>`: each shader as the title gave it (`.cdxil`) and as
+                 // translated (`.dxil`), by the hash crash reports name it with
+                 if let Some(dir) = std::env::var_os("VICTORY_SHADER_SAVE") {
+@@ -199,6 +202,18 @@ impl Shader {
+     }
+ }
+ 
++#[cfg(windows)]
++thread_local! {
++    /// (PW1) Microseconds this thread has spent translating shaders ([`Shader::translated`]).
++    static TRANSLATE_US: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
++}
++
++/// (PW1) Microseconds this thread has spent translating shaders so far.
++#[cfg(windows)]
++pub(crate) fn translate_us() -> u64 {
++    TRANSLATE_US.with(std::cell::Cell::get)
++}
++
+ #[cfg(windows)]
+ impl Shader {
+     /// The console programs of the container; `None` if they are not known.
+@@ -235,7 +250,15 @@ fn translate(container: &[u8]) -> Result<Translated, String> {
+         Some(part) => victory_shader::native_programs(part.data).map_err(|e| e.to_string())?,
+         None => Vec::new(),
+     };
+-    let host = crate::shader_cache::host_shader(container)?;
++    // (PW1, `VICTORY_PIPELINE_UNSEEN`) A shader first translated for a pipeline treated as never seen: translated
++    // without the cache, as on a first visit, and not written into it.
++    let host = if make::making_unseen() {
++        let host = victory_shader::emit::translate(container).map_err(|e| e.to_string())?;
++        samplers::know(&host.static_samplers);
++        host
++    } else {
++        crate::shader_cache::host_shader(container)?
++    };
+     let stores = programs.is_empty() || programs.iter().any(stores);
+     let threads = programs.iter().find_map(|p| match &p.io {
+         victory_shader::native::StageIo::Cs(cs) if cs.threads.iter().all(|&n| n > 0) => Some(cs.threads),
+@@ -524,8 +547,14 @@ pub(crate) fn bound(this: This) {
+         return;
+     }
+     let frame = crate::frame::current();
++    // (PW1) How long before this the title created it, whether its host pipeline is made, whether it was created in
++    // play: how much warning a first visit gives.
++    #[cfg(windows)]
++    let (created_ms_ago, made, created_in_play) = make::bind_note(&p.host);
++    #[cfg(not(windows))]
++    let (created_ms_ago, made, created_in_play) = (0u64, false, false);
+     for shader in &p.shaders {
+-        tracing::info!(pipeline = ?this, frame, stage = shader.stage, size = shader.container.len(), hash = %shader.hash, "first bind");
++        tracing::info!(pipeline = ?this, frame, stage = shader.stage, size = shader.container.len(), hash = %shader.hash, created_ms_ago, made, created_in_play, "first bind");
+     }
+ }
+ 
+@@ -569,6 +598,56 @@ pub(crate) fn making() -> u64 {
+     make::waiting()
+ }
+ 
++/// (PW1) One of our presents, of a frame that ran `draws` draws (`make::presented`).
++#[cfg(windows)]
++pub(crate) fn presented_frame(draws: u64) {
++    make::presented(draws);
++}
++
++/// (PW1, `VICTORY_PIPELINE_GATE`) At the title's present: held while the world's pipelines are made (`make::gate_hold`).
++#[cfg(windows)]
++pub(crate) fn gate_hold() {
++    make::gate_hold();
++}
++
++/// (PW1) Whether the world's frames are let through: no start-up gate (`VICTORY_PIPELINE_GATE`), or it has opened.
++/// The pad route's anchor waits for it (victory-hle `gameinput::route`).
++#[cfg(windows)]
++pub fn gate_released() -> bool {
++    make::gate_released()
++}
++
++/// (PW1) Whether the start-up gate holds the world's frames now (`make::gate_holding`): the 5-s frame line names
++/// them as held, so they are not play.
++#[cfg(windows)]
++pub(crate) fn gate_holding() -> bool {
++    make::gate_holding()
++}
++
++/// (PW1) Without the host's pipelines there is no gate.
++#[cfg(not(windows))]
++pub fn gate_released() -> bool {
++    true
++}
++
++/// (PW1) Whether the draws' safety net is on (`make::draws_safety_net`).
++#[cfg(windows)]
++pub(crate) fn draws_safety_net() -> bool {
++    make::draws_safety_net()
++}
++
++/// (PW1) A decoration bake draw was recorded or is translated: no draw is cut short near it (`make::bake_seen`).
++#[cfg(windows)]
++pub(crate) fn bake_seen() {
++    make::bake_seen();
++}
++
++/// (PW1, diagnostics) At a decoration bake draw: one line (`make::tell_bake`).
++#[cfg(all(windows, feature = "diagnostics"))]
++pub(crate) fn tell_bake(pipeline: &str) {
++    make::tell_bake(pipeline);
++}
++
+ /// Draws and dispatches dropped since the last [`take_drops`], by reason
+ /// (diagnostics).
+ #[cfg(all(windows, feature = "diagnostics"))]
+diff --git a/crates/victory-gpu/src/pipeline/host.rs b/crates/victory-gpu/src/pipeline/host.rs
+index 7e9346a..ef6a0e6 100644
+--- a/crates/victory-gpu/src/pipeline/host.rs
++++ b/crates/victory-gpu/src/pipeline/host.rs
+@@ -768,7 +768,34 @@ impl HostPipeline {
+             }
+             bound.push(stage);
+         }
+-        let (root, root_blob) = match root_signature(&host.device, &params, &samplers, compute.is_some()) {
++        // (PW1, `VICTORY_PIPELINE_UNSEEN`, test only) A pipeline treated as never seen gets one unused root constant
++        // of this process's own: the driver's cache, which may know it from an earlier run, cannot answer it, as on a
++        // first visit. Left off again if the root signature is refused with it.
++        // (Not with the pipeline store: a stored pipeline is found by a name the root signature is part of.)
++        let unseen = super::make::making_unseen() && !super::library::store_on();
++        if unseen {
++            static NONCE: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
++            let nonce = *NONCE.get_or_init(|| {
++                let t = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos());
++                (t as u32) ^ std::process::id().rotate_left(16)
++            });
++            params.push(D3D12_ROOT_PARAMETER1 {
++                ParameterType: D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS,
++                Anonymous: D3D12_ROOT_PARAMETER1_0 {
++                    Constants: D3D12_ROOT_CONSTANTS { ShaderRegister: nonce, RegisterSpace: 0x5057_0000, Num32BitValues: 1 },
++                },
++                ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
++            });
++        }
++        let made_root = match root_signature(&host.device, &params, &samplers, compute.is_some()) {
++            Err(e) if unseen => {
++                tracing::warn!(error = %e, ?shaders, "VICTORY_PIPELINE_UNSEEN: the root signature with the extra constant was refused; made without it");
++                params.pop();
++                root_signature(&host.device, &params, &samplers, compute.is_some())
++            }
++            made => made,
++        };
++        let (root, root_blob) = match made_root {
+             Ok(root) => root,
+             Err(e) => {
+                 tracing::warn!(error = %e, ?shaders, "host root signature refused");
+diff --git a/crates/victory-gpu/src/pipeline/known.rs b/crates/victory-gpu/src/pipeline/known.rs
+index f6d4dad..c1a3fdb 100644
+--- a/crates/victory-gpu/src/pipeline/known.rs
++++ b/crates/victory-gpu/src/pipeline/known.rs
+@@ -208,6 +208,8 @@ pub fn fingerprint() -> String {
+     h.update(super::library::sampler_blob_tag().as_bytes());
+     // (Round 23, `VICTORY_SAMPLER_ORDER`; foxhound v0.8 `pipeline/known.rs:208`) Empty with the switch off.
+     h.update(&super::samplers::order());
++    // (PW1, `VICTORY_PIPELINE_STORE`) Made into the store is not made into the driver's cache alone: empty when off.
++    h.update(super::library::store_tag().as_bytes());
+     h.finalize().to_hex()[..16].to_owned()
+ }
+ 
+diff --git a/crates/victory-gpu/src/pipeline/library.rs b/crates/victory-gpu/src/pipeline/library.rs
+index 8bfbf27..10ee503 100644
+--- a/crates/victory-gpu/src/pipeline/library.rs
++++ b/crates/victory-gpu/src/pipeline/library.rs
+@@ -209,11 +209,29 @@ enum Blob {
+ impl Blob {
+     /// The library file in `dir`: a library a save left beside it
+     /// ([`NEXT_FILE`]) takes its place first.
++    /// (PW1, from the outside review of 2026-12-04: the class of Darner PR
++    /// 275) The pending library is checked first: an empty one never takes
++    /// the old one's place (it is set aside as [`BAD_FILE`]); the old one is
++    /// kept as [`PREV_FILE`] until the host has taken the new one
++    /// ([`library`]: [`Blob::previous`] if it refuses it).
+     fn of(dir: &std::path::Path) -> Blob {
+         let path = dir.join(LIBRARY_FILE);
+         let next = dir.join(NEXT_FILE);
+-        if next.exists() && std::fs::rename(&next, &path).is_err() {
+-            tracing::warn!("the host pipeline library saved last could not take the old one's place");
++        if next.exists() {
++            let size = std::fs::metadata(&next).map_or(0, |m| m.len());
++            if size == 0 {
++                tracing::warn!("the host pipeline library saved last is empty: set aside, the old one kept");
++                let _ = std::fs::rename(&next, dir.join(BAD_FILE));
++            } else {
++                let prev = dir.join(PREV_FILE);
++                let kept = path.exists() && std::fs::rename(&path, &prev).is_ok();
++                if std::fs::rename(&next, &path).is_err() {
++                    tracing::warn!("the host pipeline library saved last could not take the old one's place");
++                    if kept {
++                        let _ = std::fs::rename(&prev, &path);
++                    }
++                }
++            }
+         }
+         if mapped()
+             && let Some(file) = Mapped::open(&path)
+@@ -226,6 +244,18 @@ impl Blob {
+         }
+     }
+ 
++    /// (PW1) The library a promoted one replaced ([`Blob::of`]), back in its
++    /// place: for when the host refused the new one. `None` without one.
++    fn previous(dir: &std::path::Path) -> Option<Blob> {
++        let prev = dir.join(PREV_FILE);
++        (prev.exists() && std::fs::rename(&prev, dir.join(LIBRARY_FILE)).is_ok()).then(|| Blob::of(dir))
++    }
++
++    /// (PW1) The host took the library: the one it replaced is not needed.
++    fn taken(dir: &std::path::Path) {
++        let _ = std::fs::remove_file(dir.join(PREV_FILE));
++    }
++
+     fn bytes(&self) -> &[u8] {
+         match self {
+             Blob::None => &[],
+@@ -372,11 +402,318 @@ pub(super) fn sampler_blob_tag() -> String {
+ /// Headless warmup can write individual blobs without opening the library.
+ pub(super) fn use_warm_sampler_blobs(dir: PathBuf) {
+     // (PB) By the switch, not the folder: a warm process's list may only exist once its device is made.
+-    if sampler_blobs_on() {
++    // (PW1) And for the pipeline store, which a warm fills the same way.
++    if sampler_blobs_on() || store_on() {
+         let _ = WARM_BLOB_DIR.set(dir);
+     }
+ }
+ 
++/// (PW1, the owner's order 2026-12-04: "I want all pipelines loaded before play") `VICTORY_PIPELINE_STORE=1` (default
++/// off): every host pipeline is kept in a file of its own (the driver's cached blob, `GetCachedBlob`), in a folder of
++/// the cache's `pipelines` ([`store_folder`]), and made from it again by the driver in milliseconds, instead of going
++/// into the one pipeline library. `victory warm` fills it with every pipeline the title creates, so no draw in play
++/// waits for a compile; a run adds what it makes.
++///
++/// Why files and not the library: the library is one file written whole (97 MB for some 1,900 pipelines here): with
++/// all 84,000 it would be gigabytes, rewritten by every save of a run (a save of 80 MB already cost frames of 425 ms,
++/// `vw-log1-s-city`) and 220 times by `warm --store` (400 at a time). Files are written once each, by whichever process
++/// made the pipeline, and a warm stopped anywhere loses at most the pipelines in the making.
++///
++/// Static-sampler pipelines are stored only under `VICTORY_SAMPLER_ORDER=1` (their samplers' places in the driver's
++/// table are then the same in every process; stored without it they can read through other samplers: PB's banding);
++/// without it they are made as before.
++pub(crate) fn store_on() -> bool {
++    static ON: OnceLock<bool> = OnceLock::new();
++    *ON.get_or_init(|| {
++        let on = std::env::var_os("VICTORY_PIPELINE_STORE").is_some_and(|v| v == "1");
++        if on {
++            tracing::info!(
++                ordered = super::samplers::ordered(),
++                "VICTORY_PIPELINE_STORE: every host pipeline is kept in a file of its own and made from it again \
++                 (static-sampler ones only with VICTORY_SAMPLER_ORDER=1)"
++            );
++        }
++        on
++    })
++}
++
++const STORE_FOLDER: &str = "pipeline-store-v1";
++
++/// (PW1) The store's folder for a pipeline (`samplers`: it has static samplers): with the sampler order, the one of
++/// this process's sampler list (none while there is no list, or it is broken); without, the plain one, which holds no
++/// static-sampler pipeline.
++fn store_folder(samplers: bool) -> Option<String> {
++    if super::samplers::ordered() {
++        if super::samplers::list_broken() {
++            return (!samplers).then(|| STORE_FOLDER.to_owned());
++        }
++        return super::samplers::list_id().map(|list| format!("{STORE_FOLDER}-ordered-{list}"));
++    }
++    (!samplers).then(|| STORE_FOLDER.to_owned())
++}
++
++/// (PW1) What the store's pipelines depend on beside the translation, for the warm's fingerprint: empty while off.
++pub(super) fn store_tag() -> String {
++    if store_on() { format!("{STORE_FOLDER}-ordered:{}", super::samplers::ordered()) } else { String::new() }
++}
++
++thread_local! {
++    /// (PW1) How this thread's last pipeline came from the store: 0 not by it, 1 made from its file, 2 made and written.
++    pub(crate) static FROM_STORE: std::cell::Cell<u8> = const { std::cell::Cell::new(0) };
++}
++
++/// This thread's processor time so far, in ms (to the system's tick).
++fn thread_cpu_ms() -> u64 {
++    use windows_sys::Win32::Foundation::FILETIME;
++    use windows_sys::Win32::System::Threading::{GetCurrentThread, GetThreadTimes};
++    let zero = FILETIME { dwLowDateTime: 0, dwHighDateTime: 0 };
++    let (mut created, mut exited, mut kernel, mut user) = (zero, zero, zero, zero);
++    // SAFETY: our own thread and four valid out pointers.
++    unsafe { GetThreadTimes(GetCurrentThread(), &mut created, &mut exited, &mut kernel, &mut user) };
++    let ms = |t: FILETIME| (u64::from(t.dwHighDateTime) << 32 | u64::from(t.dwLowDateTime)) / 10_000;
++    ms(user) + ms(kernel)
++}
++
++/// (PW1) The store since the start: made from a stored file, files refused by the driver (then made), files written,
++/// made without a file; and the most ms one making from a file took.
++static STORE: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
++
++/// (PW1) The store's counts since the start, for the pending-pipelines lines and the gate's.
++pub(crate) fn store_counts() -> [u64; 5] {
++    STORE.each_ref().map(|n| n.load(Ordering::Relaxed))
++}
++
++/// (PW1) Loads from the store by kind (mesh, other graphics, compute): count, ms reading the file, ms in the driver
++/// (wall), the worker's processor ms in the driver, loads over 100 ms, the longest, KB read, ms waiting in the queue
++/// before a worker took it. Where the gate's time goes.
++static KINDS: [[AtomicU64; 8]; 3] = [const { [const { AtomicU64::new(0) }; 8] }; 3];
++
++thread_local! {
++    /// (PW1) How long the pipeline this thread makes now waited in the queue (ms; `make::Pending::make`).
++    pub(crate) static QUEUED_MS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
++}
++
++/// (PW1) [`KINDS`] as one line's field.
++pub(crate) fn store_kinds() -> String {
++    ["mesh", "graphics", "compute"]
++        .iter()
++        .zip(&KINDS)
++        .map(|(name, k)| {
++            let [n, read, wall, cpu, over, max, kb, queued] = k.each_ref().map(|v| v.load(Ordering::Relaxed));
++            format!(
++                "{name}: {n} loads, queued {:.1} s, read {:.1} s, driver {:.1} s wall {:.1} s processor, over 100 ms {over}, longest {max} ms, {} MB",
++                queued as f64 / 1e3,
++                read as f64 / 1e3,
++                wall as f64 / 1e3,
++                cpu as f64 / 1e3,
++                kb >> 10
++            )
++        })
++        .collect::<Vec<_>>()
++        .join("; ")
++}
++
++/// (PW1) The pipeline `name` from its stored file in `folder`, else made and its file written ([`store_on`]).
++fn stored_pipeline(
++    folder: &std::path::Path,
++    name: &str,
++    mut create: impl FnMut(D3D12_CACHED_PIPELINE_STATE) -> windows::core::Result<ID3D12PipelineState>,
++) -> windows::core::Result<ID3D12PipelineState> {
++    use std::io::Read;
++    const MAX_BLOB: usize = 32 << 20;
++    let path = folder.join(format!("{name}.bin"));
++    let read_began = std::time::Instant::now();
++    if let Ok(file) = std::fs::File::open(&path) {
++        let mut bytes = Vec::new();
++        if file.take((MAX_BLOB + 1) as u64).read_to_end(&mut bytes).is_ok() && (1..=MAX_BLOB).contains(&bytes.len()) {
++            let read_ms = read_began.elapsed().as_millis() as u64;
++            let cached = D3D12_CACHED_PIPELINE_STATE { pCachedBlob: bytes.as_ptr().cast(), CachedBlobSizeInBytes: bytes.len() };
++            let began = std::time::Instant::now();
++            let cpu = thread_cpu_ms();
++            let _call = call("load from the store", name);
++            match create(cached) {
++                Ok(pso) => {
++                    let ms = began.elapsed().as_millis() as u64;
++                    STORE[0].fetch_add(1, Ordering::Relaxed);
++                    STORE[4].fetch_max(ms, Ordering::Relaxed);
++                    {
++                        let kind = LABEL.with(|l| {
++                            let l = l.borrow();
++                            if l.starts_with("[mesh") { 0 } else if l.starts_with("[compute") { 2 } else { 1 }
++                        });
++                        let k = &KINDS[kind];
++                        let cpu_ms = thread_cpu_ms().saturating_sub(cpu);
++                        let queued = QUEUED_MS.get();
++                        for (i, v) in [1, read_ms, ms, cpu_ms, u64::from(ms > 100), 0, bytes.len() as u64 >> 10, queued]
++                            .into_iter()
++                            .enumerate()
++                        {
++                            if i != 5 {
++                                k[i].fetch_add(v, Ordering::Relaxed);
++                            }
++                        }
++                        k[5].fetch_max(ms, Ordering::Relaxed);
++                    }
++                    LOADED.fetch_add(1, Ordering::Relaxed);
++                    FROM_STORE.set(1);
++                    // (PW1) Every load in play, with its time (the lead: loads in play with their times).
++                    if super::make::playing() {
++                        static IN_PLAY: AtomicU64 = AtomicU64::new(0);
++                        if IN_PLAY.fetch_add(1, Ordering::Relaxed) < 5000 {
++                            tracing::info!(
++                                ms,
++                                worker_cpu_ms = thread_cpu_ms().saturating_sub(cpu),
++                                read_ms,
++                                queued_ms = QUEUED_MS.get(),
++                                bytes = bytes.len(),
++                                pipeline = %LABEL.with(|l| l.borrow().clone()),
++                                "a pipeline loaded from the store in play (PW1)"
++                            );
++                        }
++                    }
++                    // (PW1) A load that takes long: the driver compiled after all, or the worker was not on a processor.
++                    if ms >= 500 {
++                        static SAID: AtomicU64 = AtomicU64::new(0);
++                        if SAID.fetch_add(1, Ordering::Relaxed) < 200 {
++                            let label = LABEL.with(|l| l.borrow().clone());
++                            tracing::info!(
++                                ms,
++                                worker_cpu_ms = thread_cpu_ms().saturating_sub(cpu),
++                                read_ms,
++                                queued_ms = QUEUED_MS.get(),
++                                bytes = bytes.len(),
++                                pipeline = %label,
++                                "a pipeline made from the store took long (PW1): processor time near the wall time is the \
++                                 driver compiling the stored code again, far below it is waiting for a processor or the disk"
++                            );
++                        }
++                    }
++                    return Ok(pso);
++                }
++                Err(error) => {
++                    STORE[1].fetch_add(1, Ordering::Relaxed);
++                    tracing::debug!(%error, name, "a stored pipeline was refused by the driver: made again");
++                }
++            }
++        }
++    }
++    let began = std::time::Instant::now();
++    let pso = {
++        let _call = call("make for the store", name);
++        create(D3D12_CACHED_PIPELINE_STATE::default())?
++    };
++    if super::make::playing() {
++        tracing::info!(
++            ms = began.elapsed().as_millis() as u64,
++            pipeline = %LABEL.with(|l| l.borrow().clone()),
++            "a pipeline made in play without a stored file (PW1): written to the store"
++        );
++    }
++    MADE.fetch_add(1, Ordering::Relaxed);
++    STORE[3].fetch_add(1, Ordering::Relaxed);
++    FROM_STORE.set(2);
++    // SAFETY: plain query on a live pipeline; the data stays live until the write is done.
++    if let Ok(blob) = unsafe { pso.GetCachedBlob() } {
++        let (data, size) = unsafe { (blob.GetBufferPointer().cast::<u8>(), blob.GetBufferSize()) };
++        if !data.is_null() && (1..=MAX_BLOB).contains(&size) && std::fs::create_dir_all(folder).is_ok() {
++            let bytes = unsafe { std::slice::from_raw_parts(data, size) };
++            if write_atomically(&path, bytes).is_ok() {
++                STORE[2].fetch_add(1, Ordering::Relaxed);
++            }
++        }
++    }
++    Ok(pso)
++}
++
++/// (PW1) The title pipelines this console's runs created (keys, as the used list has them), and of them those created
++/// in play: kept beside the used list (`created-<console>.txt`, `created-in-play-<console>.txt`), each run adding its
++/// own, so that `victory warm --created <console>` makes those of one console only, the ones created in play first.
++/// Only with the store on.
++static CREATED: Mutex<Option<[HashSet<String>; 2]>> = Mutex::new(None);
++static CREATED_CHANGED: AtomicBool = AtomicBool::new(false);
++
++fn console_name() -> &'static str {
++    match crate::console::current() {
++        crate::console::Console::SeriesX => "series-x",
++        crate::console::Console::SeriesS => "series-s",
++    }
++}
++
++/// The files of [`CREATED`] for this console.
++fn created_files() -> [String; 2] {
++    let console = console_name();
++    [format!("created-{console}.txt"), format!("created-in-play-{console}.txt")]
++}
++
++/// (PW1) The title created the pipeline `key` (in play: `in_play`).
++pub(crate) fn note_created(key: &str, in_play: bool) {
++    if !store_on() {
++        return;
++    }
++    let mut created = CREATED.lock().unwrap_or_else(|e| e.into_inner());
++    let sets = created.get_or_insert_with(|| {
++        created_files().map(|file| {
++            DIR.get()
++                .and_then(|d| std::fs::read_to_string(d.join(file)).ok())
++                .unwrap_or_default()
++                .lines()
++                .filter(|l| !l.is_empty())
++                .map(str::to_owned)
++                .collect()
++        })
++    });
++    let mut new = sets[0].insert(key.to_owned());
++    if in_play {
++        new |= sets[1].insert(key.to_owned());
++    }
++    if new {
++        CREATED_CHANGED.store(true, Ordering::Relaxed);
++    }
++}
++
++/// (PW1, `VICTORY_PIPELINE_GATE=used,extra:<n>`) The first `n` title pipelines of this console's lists of created
++/// ones that earlier runs did not draw with: those created in play first, then the rest, each by key.
++pub(crate) fn gate_extra(n: usize) -> HashSet<String> {
++    let Some(dir) = DIR.get() else { return HashSet::new() };
++    let [all, in_play] = created_files();
++    let read = |file: &str| std::fs::read_to_string(dir.join(file)).unwrap_or_default();
++    let (all, in_play) = (read(&all), read(&in_play));
++    let mut first: Vec<&str> = in_play.lines().filter(|l| !l.is_empty()).collect();
++    first.sort_unstable();
++    let firsts: HashSet<&str> = first.iter().copied().collect();
++    let mut rest: Vec<&str> = all.lines().filter(|l| !l.is_empty() && !firsts.contains(l)).collect();
++    rest.sort_unstable();
++    let extra: HashSet<String> =
++        first.into_iter().chain(rest).filter(|k| !wanted_early(k)).take(n).map(str::to_owned).collect();
++    tracing::info!(asked = n, found = extra.len(), "pipeline gate: extra pipelines started at creation (heap test)");
++    extra
++}
++
++/// (PW1) Writes [`CREATED`] if it changed (sorted, whole files: written then renamed).
++fn save_created(dir: &std::path::Path) {
++    if !CREATED_CHANGED.swap(false, Ordering::Relaxed) {
++        return;
++    }
++    let lists: Vec<(String, String)> = {
++        let created = CREATED.lock().unwrap_or_else(|e| e.into_inner());
++        let Some(sets) = created.as_ref() else { return };
++        created_files()
++            .into_iter()
++            .zip(sets.iter())
++            .map(|(file, set)| {
++                let mut keys: Vec<&str> = set.iter().map(String::as_str).collect();
++                keys.sort_unstable();
++                (file, keys.join("\n"))
++            })
++            .collect()
++    };
++    for (file, text) in lists {
++        if let Err(e) = write_atomically(&dir.join(&file), text.as_bytes()) {
++            tracing::warn!(error = %e, file, "the list of created pipelines was not written");
++        }
++    }
++}
++
+ /// Blobs used, rejected and written. All three counts are since process start.
+ static SAMPLER_BLOBS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+ 
+@@ -593,6 +930,10 @@ const LIBRARY_FILE: &str = "host-pipelines.bin";
+ /// had it mapped (a system that refuses to replace a mapped file): the next
+ /// start renames it over the library first ([`Blob::of`]).
+ const NEXT_FILE: &str = "host-pipelines.next";
++/// (PW1) The library a promoted [`NEXT_FILE`] replaced, until the host takes the new one.
++const PREV_FILE: &str = "host-pipelines.prev";
++/// (PW1) An empty [`NEXT_FILE`], set aside instead of promoted.
++const BAD_FILE: &str = "host-pipelines.next-empty";
+ const EARLY_FILE: &str = "early-pipelines.txt";
+ /// Title pipelines listed for an early start, at most.
+ const EARLY_MAX: usize = 100_000;
+@@ -603,7 +944,18 @@ fn library() -> Option<&'static Library> {
+         .get_or_init(|| {
+             let device = crate::host::host()?.device.cast::<ID3D12Device1>().ok()?;
+             let blob = DIR.get().map_or(Blob::None, |d| Blob::of(d));
+-            let library = open(&device, blob);
++            let had = !blob.bytes().is_empty();
++            let mut library = open(&device, blob);
++            // (PW1) A library promoted at this start that the host refused: the one it replaced, if there is one.
++            if let Some(dir) = DIR.get() {
++                let refused = had && library.as_ref().is_some_and(|l| matches!(l._blob, Blob::None));
++                if refused && let Some(prev) = Blob::previous(dir) {
++                    tracing::warn!("the host refused the pipeline library saved last: the one before it is used");
++                    library = open(&device, prev);
++                } else if library.is_some() {
++                    Blob::taken(dir);
++                }
++            }
+             if library.is_none() {
+                 tracing::warn!("no host pipeline library: pipelines are not kept");
+             }
+@@ -677,6 +1029,20 @@ pub(super) fn pipeline(
+ ) -> windows::core::Result<ID3D12PipelineState> {
+     let wide = HSTRING::from(name);
+     let samplers = STATIC_SAMPLERS.get();
++    // (PW1) The pipeline store, when on, before all else: a stored pipeline is there whoever met it first (a pipeline
++    // treated as never seen too: with the store, nothing is a first visit any more).
++    if store_on()
++        && let Some(folder) = store_folder(samplers)
++        && let Some(dir) = DIR.get().or_else(|| WARM_BLOB_DIR.get())
++    {
++        return stored_pipeline(&dir.join(folder), name, create);
++    }
++    // (PW1, `VICTORY_PIPELINE_UNSEEN`, test only) A pipeline treated as never seen: made by the driver, neither loaded
++    // from nor kept in the library or a stored blob (the cache is left as it was).
++    if super::make::making_unseen() {
++        MADE.fetch_add(1, Ordering::Relaxed);
++        return create(D3D12_CACHED_PIPELINE_STATE::default());
++    }
+     if samplers && samplers_made() {
+         let mode = sampler_blobs();
+         let use_blob = mode == SamplerBlobs::All || mode == SamplerBlobs::Only(kind);
+@@ -883,6 +1249,17 @@ pub(crate) fn save_while_busy() {
+ /// last save and `SAVE_EVERY` has passed (or `now`).
+ pub(crate) fn save(now: bool) {
+     const SAVE_EVERY: std::time::Duration = std::time::Duration::from_secs(20);
++    // (PW1) The lists of created pipelines, when they changed: at most every 20 s (the title creates 84,000 while it
++    // loads, and every pipeline made calls this), and at the end.
++    if let Some(dir) = DIR.get() {
++        static LAST: Mutex<Option<std::time::Instant>> = Mutex::new(None);
++        let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
++        if now || last.is_none_or(|t| t.elapsed() >= SAVE_EVERY) {
++            *last = Some(std::time::Instant::now());
++            drop(last);
++            save_created(dir);
++        }
++    }
+     let (Some(dir), Some(library)) = (DIR.get(), library()) else { return };
+     {
+         let mut last = LAST_SAVE.lock().unwrap_or_else(|e| e.into_inner());
+@@ -1166,6 +1543,38 @@ mod tests {
+         assert!(!dir.path().join(NEXT_FILE).exists());
+     }
+ 
++    /// (PW1) An empty pending library never replaces the good one; a pending
++    /// one that does keeps the old one beside it until the host has taken it,
++    /// and the old one comes back if the host refuses the new.
++    #[test]
++    fn an_empty_pending_library_never_replaces_the_good_one() {
++        let dir = tempfile::tempdir().unwrap();
++        let (path, next) = (dir.path().join(LIBRARY_FILE), dir.path().join(NEXT_FILE));
++        let good: Vec<u8> = (0..50_000u32).map(|i| i as u8).collect();
++        std::fs::write(&path, &good).unwrap();
++        std::fs::write(&next, b"").unwrap();
++        assert_eq!(Blob::of(dir.path()).bytes(), &good[..], "the old library kept");
++        assert!(!next.exists() && dir.path().join(BAD_FILE).exists(), "the empty one set aside");
++        // A pending library with bytes takes the place; the old one waits beside it.
++        let new: Vec<u8> = (0..60_000u32).map(|i| (i * 3) as u8).collect();
++        std::fs::write(&next, &new).unwrap();
++        let blob = Blob::of(dir.path());
++        assert_eq!(blob.bytes(), &new[..]);
++        assert_eq!(std::fs::read(dir.path().join(PREV_FILE)).unwrap(), good);
++        // The host refused it: the old one is back.
++        drop(blob);
++        let back = Blob::previous(dir.path()).expect("the old library");
++        assert_eq!(back.bytes(), &good[..]);
++        assert!(!dir.path().join(PREV_FILE).exists());
++        drop(back);
++        // Taken: nothing left beside it.
++        std::fs::write(&next, &new).unwrap();
++        drop(Blob::of(dir.path()));
++        Blob::taken(dir.path());
++        assert!(!dir.path().join(PREV_FILE).exists());
++        assert_eq!(std::fs::read(&path).unwrap(), new);
++    }
++
+     /// The bytes at `at` of the pattern the test below writes.
+     fn pattern(at: usize, out: &mut [u8]) {
+         for (i, word) in out.chunks_exact_mut(4).enumerate() {
+diff --git a/crates/victory-gpu/src/pipeline/make.rs b/crates/victory-gpu/src/pipeline/make.rs
+index fc7dd4a..32bc9e6 100644
+--- a/crates/victory-gpu/src/pipeline/make.rs
++++ b/crates/victory-gpu/src/pipeline/make.rs
+@@ -20,6 +20,15 @@
+ //! pipelines they were dropped; that run had no lamps and no diffuse light to
+ //! its end (run textures-d2, the first after a new translation; Belobug
+ //! 18e57db8 found the same).
++//!
++//! (PW1, 2026-12-03) A pipeline first met in play (one no earlier run drew
++//! with, so not started at creation) held a frame for the whole budget, and
++//! the next frames again, until made: 26 of the 33 frames over 300 ms of the
++//! owner's route (`fault-sites\pipeline-wait.md`). Switches, all off by
++//! default: `VICTORY_PIPELINE_HURRY` ([`hurry`]), `VICTORY_PIPELINE_START_IN_PLAY`
++//! ([`start_in_play`]), `VICTORY_PIPELINE_WAIT_ONCE_MS` ([`wait_once`]),
++//! `VICTORY_PIPELINE_FRAME_MS` ([`frame_budget`]); for tests
++//! `VICTORY_PIPELINE_UNSEEN` ([`unseen_of`]) and `VICTORY_PIPELINE_CAPTURES`.
+ 
+ use std::collections::VecDeque;
+ use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
+@@ -36,7 +45,18 @@ pub(crate) struct Pending {
+     queue_state: AtomicU8,
+     /// Taken by a worker from [`Queue::slow`].
+     was_slow: AtomicBool,
++    /// (PW1) Taken by a worker from [`Queue::play`].
++    was_play: AtomicBool,
+     made: OnceLock<Option<HostPipeline>>,
++    /// (PW1) When the title created it (`crate::host::now_ms`), and whether that was in play ([`in_play`]).
++    created_ms: u64,
++    created_in_play: bool,
++    /// (PW1, `VICTORY_PIPELINE_UNSEEN`, diagnostics) Treated as met for the first time: the reproduction of a first
++    /// visit on a cache that has met it ([`unseen_of`]).
++    unseen: bool,
++    /// (PW1) The account of its making and of the draws that asked for it before it was made: made when it is first
++    /// queued ([`start`]), so only for the few thousand queued of the title's 84,000.
++    follow: OnceLock<Box<Follow>>,
+     /// What identifies it across runs (shader containers and state), and
+     /// whether a draw or dispatch has requested it yet.
+     key: String,
+@@ -214,7 +234,21 @@ impl Pending {
+             || scene_input;
+         let family = family(&shaders);
+         let left_out = left_out(family);
++        let created_in_play = in_play();
++        // (PW1, with `VICTORY_PIPELINE_STORE`) For `victory warm --created <console>`.
++        super::library::note_created(&key, created_in_play);
++        PIPELINES_CREATED.fetch_add(1, Ordering::Relaxed);
++        if created_in_play {
++            CREATED_IN_PLAY.fetch_add(1, Ordering::Relaxed);
++        }
+         Pending {
++            created_ms: crate::host::now_ms(),
++            created_in_play,
++            // Passes over the screen and one-shot set-up work are never made unseen: started at creation as always
++            // (a lighting pass dropped at the world's first frame is lost for the whole run).
++            unseen: !screen && unseen_of(&shaders, &key),
++            follow: OnceLock::new(),
++            was_play: AtomicBool::new(false),
+             family,
+             queued_at: OnceLock::new(),
+             drops: AtomicU64::new(0),
+@@ -262,22 +296,320 @@ impl Pending {
+     fn make(&self) {
+         self.made.get_or_init(|| {
+             let began = Instant::now();
+-            let made = HostPipeline::new(&self.shaders, self.graphics.as_deref());
++            // (PW1) What the making took: translating its shaders (`pipeline::translated`), the rest (the library or
++            // the driver), and this thread's processor time in all, against the wall clock.
++            let follow = self.follow.get();
++            if let Some(f) = follow {
++                let now = crate::host::now_ms();
++                f.picked_ms.store(now + 1, Ordering::Relaxed);
++                // (PW1) How long it waited in the queue, for the store's accounting by kind.
++                super::library::QUEUED_MS.set(now.saturating_sub(f.queued_ms));
++            } else {
++                super::library::QUEUED_MS.set(0);
++            }
++            let (translating, cpu) = (super::translate_us(), thread_cpu_us());
++            super::library::FROM_STORE.set(0);
++            let made = {
++                let _unseen = Unseen::set(self.unseen);
++                HostPipeline::new(&self.shaders, self.graphics.as_deref())
++            };
++            if let Some(f) = follow {
++                f.source.store(super::library::FROM_STORE.get(), Ordering::Relaxed);
++            }
++            if let Some(f) = follow {
++                let wall = began.elapsed().as_micros() as u64;
++                let translated = super::translate_us().saturating_sub(translating);
++                f.translate_us.store(translated, Ordering::Relaxed);
++                f.compile_us.store(wall.saturating_sub(translated), Ordering::Relaxed);
++                f.cpu_us.store(thread_cpu_us().saturating_sub(cpu), Ordering::Relaxed);
++                f.made_ms.store(crate::host::now_ms() + 1, Ordering::Relaxed);
++            }
+             super::library::note_time(&self.key, began.elapsed().as_millis() as u64);
+             // (Fox P) A creation that fails is final: `made` holds `None`
+             // (the reason was logged by `HostPipeline::new`), never "being made".
+             if made.is_none() {
+                 FAILED.fetch_add(1, Ordering::Relaxed);
++                // (PW1, the outside review: count failures by name) Which one: not live, whatever the queue says.
++                static SAID: AtomicU64 = AtomicU64::new(0);
++                if SAID.fetch_add(1, Ordering::Relaxed) < 1000 {
++                    #[cfg(feature = "diagnostics")]
++                    let what = describe(self);
++                    #[cfg(not(feature = "diagnostics"))]
++                    let what = String::new();
++                    tracing::warn!(
++                        pipeline = %what,
++                        key = %self.key,
++                        in_play = in_play(),
++                        "a host pipeline failed (PW1): no host pipeline; its draws are dropped"
++                    );
++                }
++            } else {
++                LIVE.fetch_add(1, Ordering::Relaxed);
+             }
+             MADE_RECENT.fetch_add(1, Ordering::Relaxed);
+             made
+         });
+-        let (lock, done) = &DONE;
+-        let _held = lock.lock().unwrap_or_else(|e| e.into_inner());
+-        done.notify_all();
++        {
++            let (lock, done) = &DONE;
++            let _held = lock.lock().unwrap_or_else(|e| e.into_inner());
++            done.notify_all();
++        }
++        #[cfg(feature = "diagnostics")]
++        self.tell_made();
++    }
++
++    /// (PW1, diagnostics) Once made: the account of a pipeline a draw asked for before it was made, one line.
++    #[cfg(feature = "diagnostics")]
++    fn tell_made(&self) {
++        let Some(f) = self.follow.get() else { return };
++        let asked = f.asked_ms.load(Ordering::Relaxed);
++        // A draw still in its wait adds that wait first, then tells ([`wait`]).
++        if asked == 0 || f.waiting_now.load(Ordering::SeqCst) > 0 || f.told.swap(true, Ordering::Relaxed) {
++            return;
++        }
++        let ms = |us: &AtomicU64| us.load(Ordering::Relaxed) as f64 / 1000.0;
++        let at = |t: &AtomicU64| t.load(Ordering::Relaxed).saturating_sub(1);
++        let (asked, picked, made) = (asked - 1, at(&f.picked_ms), at(&f.made_ms));
++        let since = |from: u64, to: u64| to as i64 - from as i64;
++        // With `VICTORY_PIPELINE_CAPTURES`: a picture a few frames after it is made, if its draws were dropped.
++        if f.dropped.load(Ordering::Relaxed) > 0 && in_play() && !self.screen {
++            ask_capture(self, f, 2);
++        }
++        // Draws that asked meanwhile: dropped after a wait or at once; those skipped without a wait (`WAIT_ONCE_MS`,
++        // or a frame whose budget was spent).
++        tracing::info!(
++            pipeline = %describe(self),
++            unseen = self.unseen,
++            created_in_play = self.created_in_play,
++            state_at_ask = f.state_at_ask.load(Ordering::Relaxed),
++            created_to_ask_ms = since(self.created_ms, asked),
++            queued_to_ask_ms = since(f.queued_ms, asked),
++            ask_to_picked_ms = since(asked, picked),
++            ask_to_made_ms = since(asked, made),
++            translate_ms = ms(&f.translate_us),
++            compile_ms = ms(&f.compile_us),
++            worker_cpu_ms = ms(&f.cpu_us),
++            source = match f.source.load(Ordering::Relaxed) { 1 => "store", 2 => "made, stored", _ => "library or driver" },
++            raised = f.raised_ever.load(Ordering::Relaxed),
++            waits = f.waits.load(Ordering::Relaxed),
++            waited_ms = ms(&f.waited_us),
++            skipped = f.skipped.load(Ordering::Relaxed),
++            dropped = f.dropped.load(Ordering::Relaxed),
++            missing_ms = match f.first_drop_ms.load(Ordering::Relaxed) { 0 => 0, t => made.saturating_sub(t - 1) },
++            made = matches!(self.made.get(), Some(Some(_))),
++            "a pipeline a draw asked for before it was made is made (PW1): times from the first ask; compile = the making \
++             less its translations, worker_cpu = the making's processor time on the worker"
++        );
++    }
++}
++
++/// (PW1) The account of a queued pipeline ([`Pending::follow`]): its making, and the draws that asked for it before
++/// it was made. Times are `crate::host::now_ms() + 1` (0: not yet).
++#[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
++struct Follow {
++    queued_ms: u64,
++    asked_ms: AtomicU64,
++    /// Its queue state when a draw first asked for it: 0 not queued, 1 queued at creation (early), 2 asked for
++    /// already, 3 being made.
++    state_at_ask: AtomicU8,
++    picked_ms: AtomicU64,
++    made_ms: AtomicU64,
++    translate_us: AtomicU64,
++    compile_us: AtomicU64,
++    cpu_us: AtomicU64,
++    waits: AtomicU64,
++    waited_us: AtomicU64,
++    skipped: AtomicU64,
++    dropped: AtomicU64,
++    /// The worker making it (its thread id, 0: none) and whether that worker was raised to the title's priority
++    /// for it ([`raise`]); under one lock so that a raise never outlives the making.
++    maker: Mutex<(u32, bool)>,
++    raised_ever: AtomicBool,
++    told: AtomicBool,
++    /// Draws in their wait for it now.
++    waiting_now: AtomicU64,
++    /// How it was made: 0 the library or the driver, 1 from the store's file, 2 made and its store file written.
++    source: AtomicU8,
++    /// (Diagnostics) When its first draw or dispatch was dropped: from then to its making its object was missing.
++    first_drop_ms: AtomicU64,
++    /// (Diagnostics) When a draw first asked for it after it was made, if its draws had been dropped ([`ready`]).
++    asked_again_ms: AtomicU64,
++    /// (Diagnostics) Captures asked for: after its first drop, after it was made.
++    #[cfg(feature = "diagnostics")]
++    captured: AtomicU8,
++}
++
++impl Follow {
++    fn new() -> Box<Follow> {
++        Box::new(Follow {
++            queued_ms: crate::host::now_ms(),
++            asked_ms: AtomicU64::new(0),
++            state_at_ask: AtomicU8::new(0),
++            picked_ms: AtomicU64::new(0),
++            made_ms: AtomicU64::new(0),
++            translate_us: AtomicU64::new(0),
++            compile_us: AtomicU64::new(0),
++            cpu_us: AtomicU64::new(0),
++            waits: AtomicU64::new(0),
++            waited_us: AtomicU64::new(0),
++            skipped: AtomicU64::new(0),
++            dropped: AtomicU64::new(0),
++            maker: Mutex::new((0, false)),
++            raised_ever: AtomicBool::new(false),
++            told: AtomicBool::new(false),
++            waiting_now: AtomicU64::new(0),
++            source: AtomicU8::new(0),
++            first_drop_ms: AtomicU64::new(0),
++            asked_again_ms: AtomicU64::new(0),
++            #[cfg(feature = "diagnostics")]
++            captured: AtomicU8::new(0),
++        })
++    }
++}
++
++/// This thread's processor time so far (user and kernel), in microseconds (to the system's tick, 15.6 ms).
++fn thread_cpu_us() -> u64 {
++    use windows_sys::Win32::Foundation::FILETIME;
++    use windows_sys::Win32::System::Threading::{GetCurrentThread, GetThreadTimes};
++    let zero = FILETIME { dwLowDateTime: 0, dwHighDateTime: 0 };
++    let (mut created, mut exited, mut kernel, mut user) = (zero, zero, zero, zero);
++    // SAFETY: our own thread and four valid out pointers.
++    unsafe { GetThreadTimes(GetCurrentThread(), &mut created, &mut exited, &mut kernel, &mut user) };
++    let us = |t: FILETIME| (u64::from(t.dwHighDateTime) << 32 | u64::from(t.dwLowDateTime)) / 10;
++    us(user) + us(kernel)
++}
++
++thread_local! {
++    /// (PW1) This thread is making a pipeline treated as never seen ([`Pending::unseen`]).
++    static MAKING_UNSEEN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
++}
++
++/// (PW1) Whether this thread is making a pipeline treated as never seen (`VICTORY_PIPELINE_UNSEEN`): its shaders are
++/// translated without the translation cache (`pipeline::translate`), the library and the stored blobs neither give nor
++/// keep it (`library::pipeline`), and its root signature gets one unused constant of this process's own so that the
++/// driver's cache cannot answer it either (`host::HostPipeline::new`).
++pub(crate) fn making_unseen() -> bool {
++    MAKING_UNSEEN.with(std::cell::Cell::get)
++}
++
++/// Sets [`making_unseen`] for as long as it lives.
++struct Unseen(bool);
++
++impl Unseen {
++    fn set(on: bool) -> Unseen {
++        Unseen(MAKING_UNSEEN.with(|c| c.replace(on)))
++    }
++}
++
++impl Drop for Unseen {
++    fn drop(&mut self) {
++        MAKING_UNSEEN.with(|c| c.set(self.0));
++    }
++}
++
++/// (PW1, diagnostics) `VICTORY_PIPELINE_UNSEEN=<shaders>,<shaders>,...`, each the hashes of one pipeline's shaders
++/// joined by `+` in the title's order (as [`hashes`] and the "first bind" lines give them): those pipelines are made as
++/// on a first visit although this cache has met them. They are not started at the title's creation of them from the
++/// used list (`library::wanted_early`), and are made as [`making_unseen`] says. For the pipeline-wait tests: the
++/// half-second waits happen only where pipelines never seen before appear, and a warm cache hides them. Test only;
++/// without the `diagnostics` feature it does nothing.
++///
++/// Two more entries (pw-base1-x-city: the route's replay does not reach the same places twice, so a list of one run's
++/// first visits is met again only by chance): `new`, every pipeline not in the used list at its creation (a first
++/// visit anyway: it is made the same way, so that the driver's cache, which keeps what an earlier run of the same
++/// executable compiled, cannot answer it either); `share:N`, one in N of the others, chosen by its key (the same in every
++/// run): first visits made on purpose, spread over the route.
++fn unseen_of(shaders: &[Arc<Shader>], key: &str) -> bool {
++    #[cfg(feature = "diagnostics")]
++    {
++        // The combinations, whether `new` is asked, and N of `share:N` (0: none).
++        static LIST: OnceLock<(std::collections::HashSet<String>, bool, u64)> = OnceLock::new();
++        let (list, new, share) = LIST.get_or_init(|| {
++            let mut list: std::collections::HashSet<String> = std::env::var("VICTORY_PIPELINE_UNSEEN")
++                .unwrap_or_default()
++                .split(',')
++                .map(|s| s.trim().to_ascii_lowercase())
++                .filter(|s| !s.is_empty())
++                .collect();
++            let new = list.remove("new");
++            let share = list
++                .iter()
++                .find_map(|s| s.strip_prefix("share:").and_then(|n| n.parse::<u64>().ok()))
++                .unwrap_or(0);
++            list.retain(|s| !s.starts_with("share:"));
++            if !list.is_empty() || new || share > 0 {
++                tracing::warn!(
++                    pipelines = list.len(),
++                    new,
++                    share,
++                    "VICTORY_PIPELINE_UNSEEN (test only): these pipelines are made as on a first visit: not started at \
++                     creation, translated without the cache, neither loaded from nor kept in the library or the stored \
++                     blobs, and with a root signature of this process's own (the driver's cache misses); new: every \
++                     pipeline not in the used list; share: one in that many of the others, by key"
++                );
++            }
++            (list, new, share)
++        });
++        if shaders.is_empty() || list.is_empty() && !*new && *share == 0 {
++            return false;
++        }
++        if *share > 0 && u64::from_str_radix(key.get(..8).unwrap_or("0"), 16).unwrap_or(1) % *share == 0 {
++            return true;
++        }
++        if *new && !super::library::wanted_early(key) {
++            return true;
++        }
++        if list.is_empty() {
++            return false;
++        }
++        let joined: Vec<&str> = shaders.iter().map(|s| s.hash.as_str()).collect();
++        let hit = list.contains(&joined.join("+"));
++        if hit {
++            static SAID: AtomicU64 = AtomicU64::new(0);
++            if SAID.fetch_add(1, Ordering::Relaxed) < 200 {
++                tracing::info!(shaders = %joined.join("+"), "a pipeline treated as never seen (VICTORY_PIPELINE_UNSEEN)");
++            }
++        }
++        hit
++    }
++    #[cfg(not(feature = "diagnostics"))]
++    {
++        let _ = (shaders, key);
++        false
++    }
++}
++
++/// (PW1) Pipelines the title created in play ([`in_play`]), since the start.
++static CREATED_IN_PLAY: AtomicU64 = AtomicU64::new(0);
++
++/// (PW1) Presents of ours (`host::Meter::frame`) since the start, and whether one has drawn 1,000 draws or more (the
++/// world is on screen: the harness's own mark of play, `scene_at`).
++static PRESENTS: AtomicU64 = AtomicU64::new(0);
++static PLAY: AtomicBool = AtomicBool::new(false);
++/// (PW1) When play began (`crate::host::now_ms`).
++static PLAY_MS: AtomicU64 = AtomicU64::new(0);
++
++fn in_play() -> bool {
++    PLAY.load(Ordering::Relaxed)
++}
++
++/// (PW1) Our present of a frame that ran `draws` draws: the frame budget's count ([`frame_budget`]) and play.
++pub(crate) fn presented(draws: u64) {
++    PRESENTS.fetch_add(1, Ordering::Relaxed);
++    if draws >= 1000 && !PLAY.load(Ordering::Relaxed) {
++        PLAY_MS.store(crate::host::now_ms(), Ordering::Relaxed);
++        PLAY.store(true, Ordering::Relaxed);
++        tracing::info!(
++            created_before = PIPELINES_CREATED.load(Ordering::Relaxed),
++            "pipelines: the world is on screen (a present of 1,000 draws or more); pipelines the title creates from now \
++             on are counted as created in play (VICTORY_PIPELINE_START_IN_PLAY starts them at creation)"
++        );
+     }
+ }
+ 
++/// Pipelines created since the start: the title's, and ours for other bound formats ([`variant`]).
++static PIPELINES_CREATED: AtomicU64 = AtomicU64::new(0);
++
+ /// Why a pipeline has no host pipeline (diagnostics): its shaders that do
+ /// not translate, else "refused" or "being made"; `None` if it has one.
+ #[cfg(feature = "diagnostics")]
+@@ -419,12 +751,480 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
+         super::library::note_used(&p.key);
+     }
+     if p.made.get().is_none() {
++        let before = p.queue_state.load(Ordering::Relaxed);
+         start(p, REQUESTED);
++        asked(p, before);
+         wait(p, crate::frame::current());
++    } else {
++        // (PW1, diagnostics) A pipeline whose draws were dropped is asked for again once made: what was dropped
++        // comes back (one never asked again was one-shot work, lost: [`report`] names it).
++        #[cfg(feature = "diagnostics")]
++        if let Some(f) = p.follow.get()
++            && f.asked_again_ms.load(Ordering::Relaxed) == 0
++            && f.dropped.load(Ordering::Relaxed) > 0
++        {
++            f.asked_again_ms.store(crate::host::now_ms() + 1, Ordering::Relaxed);
++        }
+     }
+     p.made.get()?.as_ref()
+ }
+ 
++/// (PW1) A draw asked for `p`, not made yet (its queue state before was `before`): the first ask is noted for its
++/// account ([`Pending::follow`]), and with [`hurry`] the worker making it runs at the title's priority.
++fn asked(p: &Pending, before: u8) {
++    let Some(f) = p.follow.get() else { return };
++    if f.asked_ms.load(Ordering::Relaxed) == 0
++        && f.asked_ms.compare_exchange(0, crate::host::now_ms() + 1, Ordering::Relaxed, Ordering::Relaxed).is_ok()
++    {
++        f.state_at_ask.store(before, Ordering::Relaxed);
++    }
++    if hurry() > 0 {
++        raise(f);
++    }
++}
++
++/// (PW1) `VICTORY_PIPELINE_HURRY=<n>` (default 0: off): a pipeline a draw asks for before it is made goes to the front
++/// of the requests, and the worker that makes it runs at the title's own priority (normal) instead of the lowest until
++/// it is made, at most `n` workers at once.
++///
++/// Why: in the traced run `st-trace1-x-city` every half-second frame was one translating thread waiting for a pipeline
++/// first met in play, and the workers run at the lowest priority (`VICTORY_PIPELINE_LOWEST`) on a processor the title
++/// keeps busy: the four ped skins first met together took 0.95-2.0 s at 683 s and 2.3-3.8 s at 699 s (eleven at once on
++/// ten workers). Requests were taken in the order asked: one a frame waits for now could stand behind those of frames
++/// whose waits had run out already.
++fn hurry() -> usize {
++    static N: OnceLock<usize> = OnceLock::new();
++    *N.get_or_init(|| {
++        let n = std::env::var("VICTORY_PIPELINE_HURRY").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(0usize).min(16);
++        if n > 0 {
++            tracing::info!(
++                workers = n,
++                "VICTORY_PIPELINE_HURRY: a pipeline a draw asks for goes to the front of the requests, and its worker runs at \
++                 the title's priority until it is made (at most this many workers at once)"
++            );
++        }
++        n
++    })
++}
++
++/// (PW1) Workers raised now ([`raise`]), and since the start.
++static RAISED: AtomicU64 = AtomicU64::new(0);
++static RAISED_EVER: AtomicU64 = AtomicU64::new(0);
++
++/// (PW1) Takes one of the [`hurry`] places, if one is free.
++fn take_place() -> bool {
++    let most = hurry() as u64;
++    RAISED.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| (n < most).then_some(n + 1)).is_ok()
++}
++
++/// (PW1) Raises the worker making the pipeline of `f` (if one is making it and a place is free) to the title's
++/// priority. One not taken by a worker yet is raised by the worker that takes it ([`begin_making`]).
++fn raise(f: &Follow) {
++    let mut maker = f.maker.lock().unwrap_or_else(|e| e.into_inner());
++    let (thread, raised) = *maker;
++    if thread == 0 || raised || !take_place() {
++        return;
++    }
++    use windows_sys::Win32::Foundation::CloseHandle;
++    use windows_sys::Win32::System::Threading::{OpenThread, SetThreadPriority, THREAD_PRIORITY_NORMAL, THREAD_SET_LIMITED_INFORMATION};
++    // SAFETY: a thread of this process by its id, held by the lock above until it stops making this pipeline
++    // (`end_making` takes the same lock); the handle is closed here.
++    let done = unsafe {
++        let handle = OpenThread(THREAD_SET_LIMITED_INFORMATION, 0, thread);
++        let done = !handle.is_null() && SetThreadPriority(handle, THREAD_PRIORITY_NORMAL) != 0;
++        if !handle.is_null() {
++            CloseHandle(handle);
++        }
++        done
++    };
++    if done {
++        maker.1 = true;
++        f.raised_ever.store(true, Ordering::Relaxed);
++        RAISED_EVER.fetch_add(1, Ordering::Relaxed);
++    } else {
++        RAISED.fetch_sub(1, Ordering::Relaxed);
++    }
++}
++
++/// (PW1) A worker takes `p`: names itself its maker, and raises itself if a draw has asked for `p` ([`hurry`]).
++fn begin_making(p: &Pending) {
++    let Some(f) = p.follow.get() else { return };
++    let mut maker = f.maker.lock().unwrap_or_else(|e| e.into_inner());
++    *maker = (crate::host::thread_id(), false);
++    if hurry() > 0 && f.asked_ms.load(Ordering::Relaxed) != 0 && take_place() {
++        use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_NORMAL};
++        // SAFETY: a plain call on our own thread.
++        if unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_NORMAL) } != 0 {
++            maker.1 = true;
++            f.raised_ever.store(true, Ordering::Relaxed);
++            RAISED_EVER.fetch_add(1, Ordering::Relaxed);
++        } else {
++            RAISED.fetch_sub(1, Ordering::Relaxed);
++        }
++    }
++}
++
++/// (PW1) A worker is done with `p`: if it was raised for it, its own priority `base` again.
++fn end_making(p: &Pending, base: i32) {
++    let Some(f) = p.follow.get() else { return };
++    let mut maker = f.maker.lock().unwrap_or_else(|e| e.into_inner());
++    if maker.1 {
++        use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadPriority};
++        // SAFETY: a plain call on our own thread.
++        unsafe { SetThreadPriority(GetCurrentThread(), base) };
++        RAISED.fetch_sub(1, Ordering::Relaxed);
++    }
++    *maker = (0, false);
++}
++
++/// (PW1) `VICTORY_PIPELINE_WAIT_ONCE_MS=<ms>` (default unset: off): the most one pipeline is waited for over the
++/// whole run. Past it a draw that asks for it is dropped at once, without a wait, until its worker has made it; then
++/// it is drawn again. DRAWS only (the lead's rule): compute dispatches, passes over the screen and the title's one-shot
++/// set-up work (`screen`, [`scene_input`]) keep the long budget ([`screen_budget`], see [`wait`]): what they compute or
++/// draw can be lost for good when dropped.
++///
++/// Why: the frame's budget has no memory of a pipeline. In `st-trace1-x-city` a compute pipeline that took 4.3 s to
++/// make (`CS_UpdateAttachMeshParticles`) held seven frames in a row for their whole half second each and was dropped
++/// in every one of them all the same: the effect was missing for the same 4 s either way, the picture stood still.
++///
++/// Credit: the same idea as foxhound ef0b06b (no re-wait for a pipeline whose wait ran out, the waited one to the
++/// front of the queue, one cap over a frame's waits; GPL-3.0) and Darner's `DARNER_PIPELINE_WAIT_ONCE_MS` /
++/// `DARNER_PIPELINE_BOOST` (`fault-sites\darner-study`): read as ideas only; this is our own code.
++fn wait_once() -> Option<Duration> {
++    static ONCE: OnceLock<Option<Duration>> = OnceLock::new();
++    *ONCE.get_or_init(|| {
++        let ms = std::env::var("VICTORY_PIPELINE_WAIT_ONCE_MS").ok().and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(0);
++        if ms > 0 {
++            tracing::info!(
++                ms,
++                "VICTORY_PIPELINE_WAIT_ONCE_MS: a pipeline is waited for this long at most over the whole run; past it its \
++                 draws and dispatches are dropped without a wait until it is made (passes over the screen and one-shot \
++                 set-up work keep VICTORY_SCREEN_WAIT_MS)"
++            );
++        }
++        (ms > 0).then(|| Duration::from_millis(ms))
++    })
++}
++
++/// (PW1) `VICTORY_PIPELINE_FRAME_MS=<ms>` (default unset: off): the waiting budget of draws and dispatches other than
++/// passes over the screen is this many ms between two of our presents, over all threads, instead of
++/// `VICTORY_PIPELINE_WAIT_MS` per frame the title begins.
++///
++/// Why: the title begins its next frame while ours is still being translated, so a frame's lists can wait under two
++/// of the title's frame numbers: one list of `st-trace1-x-city` (rec 2563582) waited 503 + 502 ms in two pieces before
++/// the present it held. Every wait of a translating thread holds the next present, so counted from present to present
++/// the budget is what a frame on screen can lose to waiting.
++fn frame_budget() -> Option<Duration> {
++    static BUDGET: OnceLock<Option<Duration>> = OnceLock::new();
++    *BUDGET.get_or_init(|| {
++        let ms = std::env::var("VICTORY_PIPELINE_FRAME_MS").ok().and_then(|v| v.trim().parse::<u64>().ok());
++        if let Some(ms) = ms {
++            tracing::info!(
++                ms,
++                "VICTORY_PIPELINE_FRAME_MS: draws wait for pipelines at most this long between two presents, over all \
++                 threads (in place of VICTORY_PIPELINE_WAIT_MS per frame begun; passes over the screen as before)"
++            );
++        }
++        ms.map(Duration::from_millis)
++    })
++}
++
++/// (PW1) `VICTORY_PIPELINE_START_IN_PLAY=1` (default off): a pipeline the title creates in play ([`in_play`]) is
++/// started at its creation, as one an earlier run drew with is ([`early`]), in a lane of its own that at most half of
++/// the workers take ([`play_limit`]). The title creates what it streams in before it draws with it; a pipeline never
++/// drawn before was otherwise first queued by its first draw.
++fn start_in_play() -> bool {
++    static ON: OnceLock<bool> = OnceLock::new();
++    *ON.get_or_init(|| {
++        let on = std::env::var_os("VICTORY_PIPELINE_START_IN_PLAY").is_some_and(|v| v == "1");
++        if on {
++            tracing::info!("VICTORY_PIPELINE_START_IN_PLAY: pipelines the title creates in play are started at creation (at most half of the workers)");
++        }
++        on
++    })
++}
++
++/// (PW1) Pipelines started at creation in play ([`start_in_play`]) since the start.
++static STARTED_IN_PLAY: AtomicU64 = AtomicU64::new(0);
++
++/// (PW1) Whether the draws' safety net is on (`VICTORY_PIPELINE_WAIT_ONCE_MS` or `VICTORY_PIPELINE_FRAME_MS`).
++pub(crate) fn draws_safety_net() -> bool {
++    wait_once().is_some() || frame_budget().is_some()
++}
++
++/// (PW1) The title frame in which a decoration bake was last recorded or translated ([`bake_seen`]; `u64::MAX`: none).
++static BAKE_FRAME: AtomicU64 = AtomicU64::new(u64::MAX);
++/// (PW1) Draws that waited as without the safety net because a bake was near ([`wait`]), since the start.
++static BAKE_SPARED: AtomicU64 = AtomicU64::new(0);
++
++/// (PW1, the lead's rule after pw-pic1-x-city: a laundry van black with blocky patches from the decoration bake of frame
++/// 2449 on, cause not settled) A draw of the title's decoration bake was recorded or is being translated: no draw is cut
++/// short by the draws' safety net in this title frame and the next two ([`near_bake`]). Lists are recorded ahead of
++/// their translation, so a bake's list and the lists that feed it are translated inside that time; a draw translated
++/// before the bake's bind was recorded is not covered (the title records a frame's lists within its frame).
++pub(crate) fn bake_seen() {
++    let frame = crate::frame::current();
++    let before = BAKE_FRAME.swap(frame, Ordering::Relaxed);
++    // (Diagnostics) The rule's uncovered case: when a bake is first seen near this frame, draws already dropped in this
++    // title frame and the one before were not spared by it.
++    #[cfg(feature = "diagnostics")]
++    if draws_safety_net() && (before == u64::MAX || before.saturating_add(2) < frame) {
++        BAKES_NEW.fetch_add(1, Ordering::Relaxed);
++        let dropped: u64 = DROPS_BY_FRAME
++            .iter()
++            .filter(|(at, _)| {
++                let at = at.load(Ordering::Relaxed);
++                at != u64::MAX && at + 1 >= frame && at <= frame
++            })
++            .map(|(_, n)| n.load(Ordering::Relaxed))
++            .sum();
++        if dropped > 0 {
++            let all = UNCOVERED.fetch_add(dropped, Ordering::Relaxed) + dropped;
++            tracing::info!(
++                frame,
++                dropped,
++                all,
++                "a decoration bake was first seen after draws of its title frame or the one before had been dropped \
++                 (PW1: the bake rule's uncovered case)"
++            );
++        }
++    }
++    #[cfg(not(feature = "diagnostics"))]
++    let _ = before;
++}
++
++/// (PW1, diagnostics) Bakes first seen (after none for three title frames) with the safety net on, and the draws dropped
++/// near them before they were seen ([`bake_seen`]).
++#[cfg(feature = "diagnostics")]
++static BAKES_NEW: AtomicU64 = AtomicU64::new(0);
++#[cfg(feature = "diagnostics")]
++static UNCOVERED: AtomicU64 = AtomicU64::new(0);
++
++fn near_bake() -> bool {
++    let at = BAKE_FRAME.load(Ordering::Relaxed);
++    at != u64::MAX && crate::frame::current() <= at.saturating_add(2)
++}
++
++/// (PW1, diagnostics) Draws dropped in the last title frames, by frame (a ring of 4): for the line at a bake draw.
++#[cfg(feature = "diagnostics")]
++static DROPS_BY_FRAME: [(AtomicU64, AtomicU64); 4] = [const { (AtomicU64::new(u64::MAX), AtomicU64::new(0)) }; 4];
++
++#[cfg(feature = "diagnostics")]
++fn count_drop() {
++    let frame = crate::frame::current();
++    let (at, n) = &DROPS_BY_FRAME[(frame % 4) as usize];
++    if at.swap(frame, Ordering::Relaxed) != frame {
++        n.store(0, Ordering::Relaxed);
++    }
++    n.fetch_add(1, Ordering::Relaxed);
++}
++
++/// (PW1, diagnostics) At a draw of the decoration bake (`draw::State::early_textures`): one line, with the draws dropped
++/// for want of a pipeline in this title frame and the two before, and whether the safety net was off for them.
++#[cfg(feature = "diagnostics")]
++pub(crate) fn tell_bake(pipeline: &str) {
++    let frame = crate::frame::current();
++    let near: u64 = DROPS_BY_FRAME
++        .iter()
++        .filter(|(at, _)| {
++            let at = at.load(Ordering::Relaxed);
++            at != u64::MAX && at + 2 >= frame && at <= frame
++        })
++        .map(|(_, n)| n.load(Ordering::Relaxed))
++        .sum();
++    static SAID: AtomicU64 = AtomicU64::new(0);
++    let n = SAID.fetch_add(1, Ordering::Relaxed) + 1;
++    if n <= 400 || n.is_power_of_two() {
++        tracing::info!(
++            frame,
++            pipeline,
++            draws_dropped_near = near,
++            safety_net = draws_safety_net(),
++            spared_since_start = BAKE_SPARED.load(Ordering::Relaxed),
++            "a decoration bake draw (PW1): draws dropped for want of a pipeline in this title frame and the two before; \
++             with the safety net on, none of them was cut short by it (VICTORY_CHAIN_OPS=1: its inputs in chain-ops.txt)"
++        );
++    }
++}
++
++/// (PW1, the owner's order 2026-12-04: "I want all pipelines loaded before play") `VICTORY_PIPELINE_GATE=used` (default
++/// unset: off): when the world first comes on screen (a present of 1,000 draws or more) and pipelines are still being
++/// made or loaded, the title's presents are held until they all are: at most 900 ms each, so that the title's frame
++/// tick goes on (its GPU watchdog ends the run after 30 one-second looks at a tick that stood still), for at most
++/// 120 s in all; a progress line every second. "used": the pipelines started at creation are those earlier runs drew
++/// with (`library::wanted_early`), as without the gate. With the pipeline store (`library::store_on`) they are loaded
++/// from it in milliseconds; any other pipeline the title creates is loaded from it at its first draw.
++///
++/// `VICTORY_PIPELINE_GATE=used,extra:<n>`: also the first n others the title creates (those created in play in any
++/// run first, then the rest, as `created-in-play-<console>.txt` and `created-<console>.txt` list them, each by key):
++/// for finding how many live pipelines the driver's shader heap holds (512 MiB by default). Test only, at the lead's
++/// word: a heap filled up ends in a lost device.
++///
++/// `VICTORY_PIPELINE_GATE=all` (the owner, 2026-12-04: "every one loaded at start"): every pipeline the title creates
++/// is started at creation and the world waits for all of them (`VICTORY_PIPELINE_GATE_S`, default 300 s, at most).
++/// With the store full they are loaded from it; they stay made for the run.
++fn gate() -> (bool, usize) {
++    static GATE: OnceLock<(bool, usize)> = OnceLock::new();
++    *GATE.get_or_init(|| {
++        let text = std::env::var("VICTORY_PIPELINE_GATE").unwrap_or_default();
++        let mut parts = text.split(',').map(str::trim);
++        let first = parts.next().unwrap_or_default();
++        let on = first == "used" || first == "all";
++        let extra = if first == "all" {
++            usize::MAX
++        } else if on {
++            parts.find_map(|w| w.strip_prefix("extra:").and_then(|n| n.parse().ok())).unwrap_or(0usize)
++        } else {
++            0
++        };
++        if on {
++            tracing::info!(
++                extra,
++                "VICTORY_PIPELINE_GATE: the world's first frames are held until the pipelines started at creation are \
++                 made or loaded (at most 900 ms a present, 120 s in all); extra: that many more started at creation"
++            );
++        }
++        (on, extra)
++    })
++}
++
++/// (PW1) Whether `key` is one of the gate's extra pipelines ([`gate`]).
++fn gate_extra(key: &str) -> bool {
++    let (on, extra) = gate();
++    if !on || extra == 0 {
++        return false;
++    }
++    if extra == usize::MAX {
++        return true;
++    }
++    static EXTRA: OnceLock<std::collections::HashSet<String>> = OnceLock::new();
++    EXTRA.get_or_init(|| super::library::gate_extra(extra)).contains(key)
++}
++
++/// (PW1) The most the gate holds the world in all (`VICTORY_PIPELINE_GATE_S`, default 300 s).
++fn gate_cap() -> Duration {
++    static CAP: OnceLock<Duration> = OnceLock::new();
++    *CAP.get_or_init(|| {
++        Duration::from_secs(std::env::var("VICTORY_PIPELINE_GATE_S").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(300))
++    })
++}
++
++/// (PW1) Host pipelines made or loaded since the start (none is let go while the title keeps its pipeline).
++static LIVE: AtomicU64 = AtomicU64::new(0);
++
++/// (PW1, diagnostics) The process's and the card's memory now, for the gate's lines (the heap test).
++fn memory_now() -> String {
++    #[cfg(feature = "diagnostics")]
++    {
++        let (in_memory, committed) = crate::copystat::process_memory();
++        let card = crate::host::host().and_then(|h| h.video_memory()).unwrap_or_default();
++        format!(
++            "process {} MB in memory, {} MB committed; card {} MB in use of a {} MB budget, PC memory shared with the card {} MB",
++            in_memory >> 20,
++            committed >> 20,
++            card[1] >> 20,
++            card[0] >> 20,
++            card[3] >> 20
++        )
++    }
++    #[cfg(not(feature = "diagnostics"))]
++    String::new()
++}
++
++/// (PW1) The gate has opened: the world's first frames were held until the queue drained ([`gate_hold`]).
++static GATE_OPEN: AtomicBool = AtomicBool::new(false);
++static GATE_HELD_US: AtomicU64 = AtomicU64::new(0);
++
++/// (PW1) Whether the world's frames are let through: no gate, or it has opened ([`gate_hold`]).
++pub(crate) fn gate_released() -> bool {
++    !gate().0 || GATE_OPEN.load(Ordering::Relaxed)
++}
++
++/// (PW1) Whether the run is in play: the world is on screen and no gate holds it (each store load is then logged).
++pub(super) fn playing() -> bool {
++    in_play() && gate_released()
++}
++
++/// (PW1) Whether the gate is holding the world's frames now: the world is on screen and the gate has not opened.
++pub(crate) fn gate_holding() -> bool {
++    gate().0 && in_play() && !GATE_OPEN.load(Ordering::Relaxed)
++}
++
++/// (PW1) At the title's present: holds it while the gate is closed and pipelines are still being made ([`gate`]).
++pub(crate) fn gate_hold() {
++    if !gate().0 || !in_play() || GATE_OPEN.load(Ordering::Relaxed) {
++        return;
++    }
++    static SAID: Mutex<Option<Instant>> = Mutex::new(None);
++    static FIRST: AtomicU64 = AtomicU64::new(0);
++    let began = Instant::now();
++    if FIRST.load(Ordering::Relaxed) == 0 {
++        FIRST.store(WAITING.load(Ordering::Relaxed) + 1, Ordering::Relaxed);
++        tracing::info!(
++            pending = WAITING.load(Ordering::Relaxed),
++            "pipeline gate: the world is on screen; its frames are held until the pipelines started at creation are made or loaded"
++        );
++    }
++    let (lock, done) = &DONE;
++    let mut held = lock.lock().unwrap_or_else(|e| e.into_inner());
++    loop {
++        let pending = WAITING.load(Ordering::Relaxed);
++        let in_all = Duration::from_micros(GATE_HELD_US.load(Ordering::Relaxed)) + began.elapsed();
++        if pending == 0 || in_all >= gate_cap() {
++            drop(held);
++            GATE_OPEN.store(true, Ordering::Relaxed);
++            let [loaded, refused, written, made, slowest] = super::library::store_counts();
++            tracing::info!(
++                held_ms = in_all.as_millis() as u64,
++                pending,
++                at_first = FIRST.load(Ordering::Relaxed).saturating_sub(1),
++                from_store = loaded,
++                refused,
++                made_without_store = made,
++                written,
++                slowest_store_ms = slowest,
++                live = LIVE.load(Ordering::Relaxed),
++                memory = %memory_now(),
++                by_kind = %super::library::store_kinds(),
++                "pipeline gate open: {}",
++                if pending == 0 { "every pipeline started at creation is made or loaded" } else { "VICTORY_PIPELINE_GATE_S held: opened with pipelines still being made" }
++            );
++            break;
++        }
++        if began.elapsed() >= Duration::from_millis(900) {
++            drop(held);
++            GATE_HELD_US.fetch_add(began.elapsed().as_micros() as u64, Ordering::Relaxed);
++            let mut said = SAID.lock().unwrap_or_else(|e| e.into_inner());
++            if said.is_none_or(|t| t.elapsed() >= Duration::from_secs(1)) {
++                *said = Some(Instant::now());
++                tracing::info!(
++                    pending,
++                    held_ms = (in_all.as_millis() as u64),
++                    busy = BUSY.load(Ordering::Relaxed),
++                    live = LIVE.load(Ordering::Relaxed),
++                    memory = %memory_now(),
++                    "pipeline gate: still being made or loaded"
++                );
++            }
++            return;
++        }
++        held = done.wait_timeout(held, Duration::from_millis(50)).unwrap_or_else(|e| e.into_inner()).0;
++    }
++    GATE_HELD_US.fetch_add(began.elapsed().as_micros() as u64, Ordering::Relaxed);
++}
++
++/// (PW1) How many workers may make pipelines of the play lane at once ([`start_in_play`]): half of them.
++fn play_limit() -> usize {
++    static LIMIT: OnceLock<usize> = OnceLock::new();
++    *LIMIT.get_or_init(|| (WORKERS.load(Ordering::Relaxed) as usize / 2).max(1))
++}
++
++/// (PW1) For the "first bind" line: ms since the title created `p`, whether its host pipeline is made (or failed),
++/// whether it was created in play.
++pub(crate) fn bind_note(p: &Pending) -> (u64, bool, bool) {
++    (crate::host::now_ms().saturating_sub(p.created_ms), p.made.get().is_some(), p.created_in_play)
++}
++
+ /// Makes `p` on this thread if it is not made yet (waiting for a worker
+ /// that is making it); whether it has a host pipeline.
+ pub(crate) fn now(p: &Arc<Pending>) -> bool {
+@@ -442,9 +1242,17 @@ pub(crate) fn early(p: &Arc<Pending>) {
+     if p.left_out.is_some() {
+         return;
+     }
+-    if !p.shaders.is_empty() && (p.scene_input || super::library::wanted_early(&p.key)) {
++    if p.shaders.is_empty() {
++        return;
++    }
++    // (PW1) A pipeline treated as never seen is not started from the used list (`VICTORY_PIPELINE_UNSEEN`); one of the
++    // gate's extra pipelines is started whatever it is (`VICTORY_PIPELINE_GATE=...,extra:N`).
++    if p.scene_input || !p.unseen && super::library::wanted_early(&p.key) || gate_extra(&p.key) {
+         super::library::EARLY.fetch_add(1, Ordering::Relaxed);
+         start(p, if p.scene_input { REQUESTED } else { EARLY });
++    } else if p.created_in_play && start_in_play() {
++        STARTED_IN_PLAY.fetch_add(1, Ordering::Relaxed);
++        start_in(p, EARLY, |queue| queue.push_play(p));
+     }
+ }
+ 
+@@ -463,11 +1271,48 @@ fn shared_budget() -> bool {
+ 
+ /// Waits for `p` while frame `frame` has budget left.
+ fn wait(p: &Pending, frame: u64) {
+-    let screen = p.screen && screens_first();
+-    let budget = if screen { screen_budget() } else { wait_budget() };
++    // (PW1, the lead's rule 2026-12-04) With the draws' safety net on (`VICTORY_PIPELINE_WAIT_ONCE_MS` or
++    // `VICTORY_PIPELINE_FRAME_MS`), a compute dispatch waits as a pass over the screen does ([`screen_budget`]), never
++    // cut short by the draws' rules: dispatches carry simulation and lighting state, and one run once
++    // (`CS_InitSimBuffer` in pw-sfix-x-city, dropped twice after 100 ms) is lost for good; a short freeze is better.
++    // Passes over the screen and one-shot set-up work (`screen`, [`scene_input`]) wait so anyway.
++    let long_for_dispatches = p.graphics.is_none() && draws_safety_net();
++    let screen = (p.screen || long_for_dispatches) && screens_first();
++    // (PW1, the lead's rule after pw-pic1-x-city's black van) No draw near a decoration bake is cut short: while a bake
++    // was recorded in this title frame or the two before ([`bake_seen`]), draws wait as without the safety net.
++    let draws_rules = !screen && draws_safety_net() && !near_bake();
++    if !screen && draws_safety_net() && !draws_rules {
++        BAKE_SPARED.fetch_add(1, Ordering::Relaxed);
++    }
++    let mut budget = if screen { screen_budget() } else { wait_budget() };
++    // (PW1) `VICTORY_PIPELINE_FRAME_MS`: counted between two of our presents instead.
++    let mut frame = frame;
++    if draws_rules && let Some(b) = frame_budget() {
++        (budget, frame) = (b, PRESENTS.load(Ordering::Relaxed));
++    }
++    let follow = p.follow.get();
++    // An ask answered without a wait while it is not made.
++    let skip = || {
++        if let Some(f) = follow {
++            f.skipped.fetch_add(1, Ordering::Relaxed);
++        }
++    };
+     if budget.is_zero() {
++        skip();
+         return;
+     }
++    // (PW1) `VICTORY_PIPELINE_WAIT_ONCE_MS`: what is left of this pipeline's wait over the run.
++    let mut once_left = Duration::MAX;
++    if draws_rules
++        && let Some(once) = wait_once()
++        && let Some(f) = follow
++    {
++        once_left = once.saturating_sub(Duration::from_micros(f.waited_us.load(Ordering::Relaxed)));
++        if once_left.is_zero() {
++            skip();
++            return;
++        }
++    }
+     // The frame the budget belongs to, and what was waited of it (or is
+     // taken by a thread waiting now); of the passes over the screen too.
+     static SPENT: [Mutex<(u64, Duration)>; 2] = [const { Mutex::new((u64::MAX, Duration::ZERO)) }; 2];
+@@ -478,16 +1323,20 @@ fn wait(p: &Pending, frame: u64) {
+         if spent.0 != frame {
+             *spent = (frame, Duration::ZERO);
+         }
+-        let left = budget.saturating_sub(spent.1);
++        let left = budget.saturating_sub(spent.1).min(once_left);
+         if shared {
+             spent.1 += left;
+         }
+         left
+     };
+     if left.is_zero() {
++        skip();
+         return;
+     }
+     let started = Instant::now();
++    if let Some(f) = follow {
++        f.waiting_now.fetch_add(1, Ordering::SeqCst);
++    }
+     // (Engineer TP1, `VICTORY_TPROF=1`) A row of its own (stutter-causes.md).
+     #[cfg(all(windows, feature = "diagnostics"))]
+     let _tp = crate::tprof::Guard::new(crate::tprof::P_PIPE_WAIT);
+@@ -504,12 +1353,43 @@ fn wait(p: &Pending, frame: u64) {
+     }
+     drop(held);
+     let waited = started.elapsed().min(left);
++    if let Some(f) = follow {
++        f.waits.fetch_add(1, Ordering::Relaxed);
++        let before = f.waited_us.fetch_add(waited.as_micros() as u64, Ordering::Relaxed);
++        #[cfg(feature = "diagnostics")]
++        if let Some(once) = wait_once()
++            && !screen
++            && p.made.get().is_none()
++            && Duration::from_micros(before) + waited >= once
++        {
++            static SAID: AtomicU64 = AtomicU64::new(0);
++            let n = SAID.fetch_add(1, Ordering::Relaxed) + 1;
++            if n <= 50 || n.is_power_of_two() {
++                tracing::info!(
++                    n,
++                    pipeline = %describe(p),
++                    waited_ms = (Duration::from_micros(before) + waited).as_millis() as u64,
++                    "a pipeline's wait is spent (VICTORY_PIPELINE_WAIT_ONCE_MS): its draws and dispatches are dropped \
++                     without a wait until it is made"
++                );
++            }
++        }
++        #[cfg(not(feature = "diagnostics"))]
++        let _ = before;
++        f.waiting_now.fetch_sub(1, Ordering::SeqCst);
++        // Made meanwhile: its account, with this wait in it (the worker leaves it to the last draw waiting).
++        #[cfg(feature = "diagnostics")]
++        if p.made.get().is_some() {
++            p.tell_made();
++        }
++    }
+     if screen && waited > Duration::from_millis(500) {
+         tracing::info!(
+             ms = waited.as_millis() as u64,
+             made = p.made.get().is_some(),
++            dispatch = p.graphics.is_none(),
+             shaders = ?p.shaders,
+-            "a pass over the screen was waited for (VICTORY_SCREEN_WAIT_MS=0: dropped past half a second a frame)"
++            "a pass over the screen (or with the draws' safety net, a dispatch) was waited for (VICTORY_SCREEN_WAIT_MS=0: dropped past half a second a frame)"
+         );
+     }
+     {
+@@ -565,6 +1445,10 @@ struct Queue {
+     slow: VecDeque<Arc<Pending>>,
+     slow_now: usize,
+     requested: VecDeque<Arc<Pending>>,
++    /// (PW1) Pipelines the title created in play, started at creation ([`start_in_play`]), and how many of them are
++    /// being made ([`play_limit`]).
++    play: VecDeque<Arc<Pending>>,
++    play_now: usize,
+     /// (Fox P, diagnostics) Every pipeline queued and not seen made yet by
+     /// [`report`].
+     #[cfg(feature = "diagnostics")]
+@@ -581,9 +1465,22 @@ impl Queue {
+             slow: VecDeque::new(),
+             slow_now: 0,
+             requested: VecDeque::new(),
++            play: VecDeque::new(),
++            play_now: 0,
+         }
+     }
+ 
++    /// (PW1) Queues `p`, created in play, in the play lane ([`start_in_play`]); as [`Queue::push`].
++    fn push_play(&mut self, p: &Arc<Pending>) -> Option<bool> {
++        let prev = p.queue_state.load(Ordering::Relaxed);
++        if prev >= EARLY {
++            return None;
++        }
++        p.queue_state.store(EARLY, Ordering::Relaxed);
++        self.play.push_back(p.clone());
++        Some(prev == NOT_QUEUED)
++    }
++
+     /// Queues an unrequested pipeline or promotes one queued at creation.
+     /// Returns whether it is new to the queue, or `None` if nothing changed.
+     fn push(&mut self, p: &Arc<Pending>, priority: u8) -> Option<bool> {
+@@ -598,6 +1495,9 @@ impl Queue {
+         p.queue_state.store(priority, Ordering::Relaxed);
+         if priority == REQUESTED && p.screen && screens_first() {
+             self.screen.push_back(p.clone());
++        } else if priority == REQUESTED && hurry() > 0 {
++            // (PW1) The draw that asks now waits for it now; those asked before are no longer waited for.
++            self.requested.push_front(p.clone());
+         } else if priority == REQUESTED {
+             self.requested.push_back(p.clone());
+         } else if slow {
+@@ -623,6 +1523,13 @@ impl Queue {
+                     self.slow_now += 1;
+                 }
+             }
++            if p.is_none() && self.play_now < play_limit() {
++                p = unclaimed(&mut self.play);
++                if let Some(p) = &p {
++                    p.was_play.store(true, Ordering::Relaxed);
++                    self.play_now += 1;
++                }
++            }
+         }
+         let p = p?;
+         p.queue_state.store(MAKING, Ordering::Relaxed);
+@@ -636,9 +1543,16 @@ static AVAILABLE: Condvar = Condvar::new();
+ /// Start or promote work for a draw without waiting behind the entire early
+ /// list. Queue changes and worker claims happen under the same lock.
+ fn start(p: &Arc<Pending>, priority: u8) {
++    start_in(p, priority, |queue| queue.push(p, priority));
++}
++
++/// As [`start`], queued by `push`.
++fn start_in(p: &Arc<Pending>, priority: u8, push: impl FnOnce(&mut Queue) -> Option<bool>) {
+     if p.queue_state.load(Ordering::Relaxed) >= priority {
+         return;
+     }
++    // (PW1) Its account, from its first queueing on.
++    let _ = p.follow.get_or_init(Follow::new);
+     if !workers() {
+         if p.queue_state.swap(MAKING, Ordering::Relaxed) == NOT_QUEUED {
+             p.make();
+@@ -646,7 +1560,7 @@ fn start(p: &Arc<Pending>, priority: u8) {
+         return;
+     }
+     let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+-    if let Some(new) = queue.push(p, priority) {
++    if let Some(new) = push(&mut queue) {
+         if new {
+             PEAK.fetch_max(WAITING.fetch_add(1, Ordering::Relaxed) + 1, Ordering::Relaxed);
+             #[cfg(feature = "diagnostics")]
+@@ -713,14 +1627,19 @@ fn workers() -> bool {
+                     // and the streaming one, which is below normal itself
+                     // (`VICTORY_PIPELINE_LOWEST=0`: level with it, as before).
+                     let lowest = !screens_only && std::env::var_os("VICTORY_PIPELINE_LOWEST").is_none_or(|v| v != "0");
++                    let base = {
++                        use windows::Win32::System::Threading::*;
++                        if lowest { THREAD_PRIORITY_LOWEST } else { THREAD_PRIORITY_BELOW_NORMAL }
++                    };
+                     // SAFETY: a plain call on our own thread.
+                     unsafe {
+                         use windows::Win32::System::Threading::*;
+-                        let priority = if lowest { THREAD_PRIORITY_LOWEST } else { THREAD_PRIORITY_BELOW_NORMAL };
+-                        let _ = SetThreadPriority(GetCurrentThread(), priority);
++                        let _ = SetThreadPriority(GetCurrentThread(), base);
+                     }
+                     loop {
+                         let p = next(screens_only);
++                        // (PW1, `VICTORY_PIPELINE_HURRY`) Its maker, raised while a draw has asked for it.
++                        begin_making(&p);
+                         BUSY.fetch_add(1, Ordering::Relaxed);
+                         // (Fox P) A creation that panics (translator or
+                         // driver wrapper) would end this worker and leave the
+@@ -735,12 +1654,18 @@ fn workers() -> bool {
+                             let _held = lock.lock().unwrap_or_else(|e| e.into_inner());
+                             done.notify_all();
+                         }
++                        end_making(&p, base.0);
+                         BUSY.fetch_sub(1, Ordering::Relaxed);
+                         if p.was_slow.load(Ordering::Relaxed) {
+                             let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+                             queue.slow_now -= 1;
+                             AVAILABLE.notify_all();
+                         }
++                        if p.was_play.load(Ordering::Relaxed) {
++                            let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
++                            queue.play_now -= 1;
++                            AVAILABLE.notify_all();
++                        }
+                         if WAITING.fetch_sub(1, Ordering::Relaxed) == 1 {
+                             drained();
+                         } else {
+@@ -779,6 +1704,20 @@ static DROPPERS: Mutex<Vec<Arc<Pending>>> = Mutex::new(Vec::new());
+ #[cfg(feature = "diagnostics")]
+ pub(crate) fn note_dropped(p: &Arc<Pending>) {
+     p.drops.fetch_add(1, Ordering::Relaxed);
++    if p.left_out.is_none() {
++        count_drop();
++    }
++    // (PW1) Its account; with `VICTORY_PIPELINE_CAPTURES` a picture a few frames after its first drop.
++    if p.left_out.is_none()
++        && let Some(f) = p.follow.get()
++    {
++        if f.dropped.fetch_add(1, Ordering::Relaxed) == 0 {
++            f.first_drop_ms.store(crate::host::now_ms() + 1, Ordering::Relaxed);
++            if in_play() && !p.screen {
++                ask_capture(p, f, 1);
++            }
++        }
++    }
+     if !p.followed.load(Ordering::Relaxed) && !p.followed.swap(true, Ordering::Relaxed) {
+         // (Missing heads) One line per pipeline when its draws or dispatches begin to be
+         // dropped: the report names the ten that drop most, so one-shot work (a bake, its
+@@ -797,6 +1736,47 @@ pub(crate) fn note_dropped(p: &Arc<Pending>) {
+     }
+ }
+ 
++/// (PW1, diagnostics) `VICTORY_PIPELINE_CAPTURES=<n>` (default 0) with `VICTORY_CAPTURE`: at most `n` pictures, each
++/// three presents after a pipeline's draws first drop in play (`bit` 1: what is missing while it is made) and after
++/// it is made (`bit` 2: the same with it), one of each per pipeline. Every picture read back costs its frame about
++/// 100 ms: leave the captured frames out of frame-time counts.
++#[cfg(feature = "diagnostics")]
++fn ask_capture(p: &Pending, f: &Follow, bit: u8) {
++    static MOST: OnceLock<u64> = OnceLock::new();
++    static TAKEN: AtomicU64 = AtomicU64::new(0);
++    let most = *MOST.get_or_init(|| {
++        std::env::var("VICTORY_PIPELINE_CAPTURES").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(0)
++    });
++    // (pw-sbase-x-city: all 40 went to the world's first second, a storm of first drops at a cold start.) Pairs only:
++    // a first drop 60 s or more into play and at least 2 s after the last pair began, then its making.
++    static LAST_PAIR: AtomicU64 = AtomicU64::new(0);
++    let now = crate::host::now_ms();
++    if most == 0 || !in_play() {
++        return;
++    }
++    if bit == 1 {
++        let play_from = PLAY_MS.load(Ordering::Relaxed);
++        let last = LAST_PAIR.load(Ordering::Relaxed);
++        if now < play_from + 60_000 || last != 0 && now < last + 2_000 || TAKEN.load(Ordering::Relaxed) + 2 > most {
++            return;
++        }
++        LAST_PAIR.store(now, Ordering::Relaxed);
++    } else if f.captured.load(Ordering::Relaxed) & 1 == 0 {
++        return;
++    }
++    if f.captured.fetch_or(bit, Ordering::Relaxed) & bit != 0 || TAKEN.fetch_add(1, Ordering::Relaxed) >= most {
++        return;
++    }
++    let frame = crate::queue::presented() + 3;
++    crate::capture::ask(frame);
++    tracing::info!(
++        frame,
++        pipeline = %describe(p),
++        "a picture asked (VICTORY_PIPELINE_CAPTURES): {}",
++        if bit == 1 { "its draws are dropped (first drop + 3 presents)" } else { "it is made (+ 3 presents)" }
++    );
++}
++
+ /// A program's name as its container carries it (`..._Wrapped`), if any.
+ #[cfg(feature = "diagnostics")]
+ pub(super) fn program_name(container: &[u8]) -> Option<String> {
+@@ -867,6 +1847,25 @@ pub(crate) fn report(frames: f64) {
+                 top.push((n, p.clone()));
+             }
+             let keep = n > 0 || !matches!(p.made.get(), Some(Some(_)));
++            // (PW1) Made for 3 s or more and not asked for again since its draws were dropped: one-shot work (a
++            // bake, a set-up pass, a scene's first dispatch) that is lost, or a model gone from view meanwhile.
++            if !keep && p.left_out.is_none() && let Some(f) = p.follow.get() {
++                let made_ms = f.made_ms.load(Ordering::Relaxed).saturating_sub(1);
++                if f.asked_again_ms.load(Ordering::Relaxed) == 0 && f.dropped.load(Ordering::Relaxed) > 0 {
++                    if crate::host::now_ms().saturating_sub(made_ms) < 3000 {
++                        return true;
++                    }
++                    tracing::info!(
++                        pipeline = %describe(p),
++                        dropped = f.dropped.load(Ordering::Relaxed),
++                        waited_ms = f.waited_us.load(Ordering::Relaxed) / 1000,
++                        screen = p.screen,
++                        unseen = p.unseen,
++                        "a pipeline whose draws were dropped was not asked for again in the 3 s after it was made (PW1): \
++                         one-shot work lost, or what it draws left the view"
++                    );
++                }
++            }
+             if !keep {
+                 p.followed.store(false, Ordering::Relaxed);
+             }
+@@ -915,6 +1914,38 @@ pub(crate) fn report(frames: f64) {
+         "host pipelines since the start: made (compiled, or answered by the driver's own cache), loaded from the \
+          library, static-sampler pipelines from a stored blob"
+     );
++    // (PW1) Pipelines the title created in play, of them started at creation; workers raised now and since the start.
++    tracing::info!(
++        created = PIPELINES_CREATED.load(Ordering::Relaxed),
++        created_in_play = CREATED_IN_PLAY.load(Ordering::Relaxed),
++        started_in_play = STARTED_IN_PLAY.load(Ordering::Relaxed),
++        raised_now = RAISED.load(Ordering::Relaxed),
++        raised_since_start = RAISED_EVER.load(Ordering::Relaxed),
++        live = LIVE.load(Ordering::Relaxed),
++        bakes_seen = BAKES_NEW.load(Ordering::Relaxed),
++        bake_spared = BAKE_SPARED.load(Ordering::Relaxed),
++        bake_uncovered_drops = UNCOVERED.load(Ordering::Relaxed),
++        presents = PRESENTS.load(Ordering::Relaxed),
++        "pipelines (PW1): created since the start, of them in play (after the first present of 1,000 draws), started at \
++         creation in play (VICTORY_PIPELINE_START_IN_PLAY); workers raised for waiting draws (VICTORY_PIPELINE_HURRY)"
++    );
++    if super::library::store_on() {
++        let [loaded, refused, written, made, slowest] = super::library::store_counts();
++        tracing::info!(
++            loaded,
++            refused,
++            written,
++            made,
++            slowest_load_ms = slowest,
++            gate_open = GATE_OPEN.load(Ordering::Relaxed),
++            gate_held_ms = GATE_HELD_US.load(Ordering::Relaxed) / 1000,
++            live = LIVE.load(Ordering::Relaxed),
++            memory = %memory_now(),
++            by_kind = %super::library::store_kinds(),
++            "pipeline store (PW1) since the start: made from a stored file, files the driver refused, files written, \
++             made without a file; the gate"
++        );
++    }
+     let families: Vec<String> = FAMILIES
+         .iter()
+         .zip(&FAMILY_RUNS)
+@@ -1061,6 +2092,43 @@ mod tests {
+         assert!(queue.pop(false, 1).is_none());
+     }
+ 
++    /// (PW1) Pipelines started at creation in play come after every other kind, at most `play_limit` at once; one a
++    /// draw then asks for goes with the requests and is not taken twice.
++    #[test]
++    fn the_play_lane_comes_last_and_takes_a_share_of_the_workers() {
++        let new = || Arc::new(Pending::new(Vec::new(), None));
++        let limit = play_limit();
++        let (early, asked) = (new(), new());
++        let play: Vec<_> = (0..limit + 2).map(|_| new()).collect();
++        let mut queue = Queue::new();
++        for p in &play {
++            assert_eq!(queue.push_play(p), Some(true));
++            assert_eq!(queue.push_play(p), None);
++        }
++        assert_eq!(queue.push(&early, EARLY), Some(true));
++        // The last of the play lane is asked for by a draw: a request now.
++        assert_eq!(queue.push_as(&play[limit + 1], REQUESTED, false), Some(false));
++        assert_eq!(queue.push(&asked, REQUESTED), Some(true));
++        let first = queue.pop(false, usize::MAX).unwrap();
++        let second = queue.pop(false, usize::MAX).unwrap();
++        // The two requests (in either order: with VICTORY_PIPELINE_HURRY the newest goes first), then the early one.
++        assert!([&asked, &play[limit + 1]].iter().any(|p| Arc::ptr_eq(p, &first)));
++        assert!([&asked, &play[limit + 1]].iter().any(|p| Arc::ptr_eq(p, &second)));
++        assert!(Arc::ptr_eq(&queue.pop(false, usize::MAX).unwrap(), &early));
++        for p in &play[..limit] {
++            let taken = queue.pop(false, usize::MAX).unwrap();
++            assert!(Arc::ptr_eq(&taken, p));
++            assert!(taken.was_play.load(Ordering::Relaxed));
++        }
++        // The lane is at its limit; once a place is free the next one goes, and the asked-for one is not taken again.
++        assert!(queue.pop(false, usize::MAX).is_none());
++        queue.play_now -= 1;
++        assert!(Arc::ptr_eq(&queue.pop(false, usize::MAX).unwrap(), &play[limit]));
++        queue.play_now -= limit;
++        assert!(queue.pop(false, usize::MAX).is_none(), "the asked-for one left the lane");
++        assert!(queue.pop(true, usize::MAX).is_none());
++    }
++
+     /// Passes over the screen go before all others, and workers of their own
+     /// take nothing else.
+     #[test]
+diff --git a/crates/victory-gpu/src/queue.rs b/crates/victory-gpu/src/queue.rs
+index 3fb3b4c..c131468 100644
+--- a/crates/victory-gpu/src/queue.rs
++++ b/crates/victory-gpu/src/queue.rs
+@@ -949,6 +949,9 @@ extern "system" fn present(
+     }
+     let _presenting = Presenting(std::time::Instant::now());
+     let _site = crate::hangwatch::at(&"title call: Present (queue::present)");
++    // (PW1, `VICTORY_PIPELINE_GATE`) The world's first frames wait for its pipelines.
++    #[cfg(windows)]
++    crate::pipeline::gate_hold();
+     #[cfg(all(windows, feature = "diagnostics"))]
+     crate::copystat::present_begins();
+     let called = crate::timeline::span("the title's Present");
+diff --git a/crates/victory-hle/src/modules/gameinput.rs b/crates/victory-hle/src/modules/gameinput.rs
+index 17feb57..e782c84 100644
+--- a/crates/victory-hle/src/modules/gameinput.rs
++++ b/crates/victory-hle/src/modules/gameinput.rs
+@@ -791,7 +791,8 @@ fn auto_buttons() -> u32 {
+ /// the keyboard and the host's pads give (with `VICTORY_KEYS_ONLY=1` the host's pads give nothing).
+ ///
+ /// The anchor is the first input poll after the title presented a frame of `VICTORY_PAD_ANCHOR_DRAWS` (1000) draws
+-/// or more: the world is on the screen (the timing runs' "scene" mark). Times are the wall clock's, not frames: the
++/// or more: the world is on the screen (the timing runs' "scene" mark); with the start-up gate (`VICTORY_PIPELINE_GATE`)
++/// the first poll after the gate has opened. Times are the wall clock's, not frames: the
+ /// title's simulation runs by the clock, so a trigger held for three seconds has to be held for three seconds in a
+ /// run with another frame rate. Only with the one pad (`VICTORY_ONE_PAD`, the default).
+ mod route {
+@@ -826,11 +827,17 @@ mod route {
+         let mut anchor = ANCHOR.lock().unwrap_or_else(|e| e.into_inner());
+         if anchor.is_none() {
+             let draws = victory_gpu::frame::PRESENTED_DRAWS.load(Ordering::Relaxed);
+-            if draws < anchor_draws() {
++            // (PW1) With the start-up gate (`VICTORY_PIPELINE_GATE`) the world's first frames are held while pipelines
++            // load: the route starts when the gate opens, not while play is held.
++            if draws < anchor_draws() || !victory_gpu::pipeline::gate_released() {
+                 return None;
+             }
+             *anchor = Some(Instant::now());
+-            tracing::info!(draws, "pad route: the anchor (the world is on the screen); recording and replay count from here");
++            tracing::info!(
++                draws,
++                gate_released = victory_gpu::pipeline::gate_released(),
++                "pad route: the anchor (the world is on the screen and the start-up gate, if any, is open); recording and replay count from here"
++            );
+         }
+         anchor.map(|at| at.elapsed().as_micros() as u64)
+     }

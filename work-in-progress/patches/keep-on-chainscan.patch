@@ -1,0 +1,1258 @@
+diff --git a/crates/victory-gpu/src/host.rs b/crates/victory-gpu/src/host.rs
+index 48c7e6b..75df4b2 100644
+--- a/crates/victory-gpu/src/host.rs
++++ b/crates/victory-gpu/src/host.rs
+@@ -127,7 +127,11 @@ pub(crate) fn moment() -> u64 {
+ /// for seconds, and at many frames per second not for many frames. (A title
+ /// that never waits for frames has no frame count: nothing is then idle.)
+ pub(crate) fn long_ago(moment: u64, ms: u64, frames: u64) -> bool {
+-    let now = self::moment();
++    long_ago_at(moment, self::moment(), ms, frames)
++}
++
++/// [`long_ago`] seen from the moment `now` (for tests of what decides by it).
++pub(crate) fn long_ago_at(moment: u64, now: u64, ms: u64, frames: u64) -> bool {
+     let tenths = (now & 0xffff_ffff).saturating_sub(moment & 0xffff_ffff);
+     (now >> 32).saturating_sub(moment >> 32) >= frames && tenths * 100 >= ms
+ }
+@@ -162,23 +166,7 @@ pub(crate) fn vram_keep(budget: u64, used: u64) -> (u64, u64) {
+         return (IDLE_MS, u64::MAX);
+     }
+     let share = |percent: u64| budget / 100 * percent;
+-    // (Lead, 2026-12-03, `VICTORY_VRAM_KEEP_PCT=start,target,short`, default 88,85,95) Series X city sits at about
+-    // 92 % of the card's budget, so the pressure rule ran the whole time (lead-xt-aside2-x-city: 233,079 copies let
+-    // go, 40,350 made again) and the outside review ties those sweeps to long frames; a test of starting later.
+-    static PCT: OnceLock<(u64, u64, u64)> = OnceLock::new();
+-    let (start, target, short) = *PCT.get_or_init(|| {
+-        let given: Vec<u64> = std::env::var("VICTORY_VRAM_KEEP_PCT")
+-            .ok()
+-            .map(|v| v.split(',').filter_map(|p| p.trim().parse().ok()).collect())
+-            .unwrap_or_default();
+-        match given[..] {
+-            [start, target, short] if target <= start && start <= short && short <= 100 => {
+-                tracing::warn!(start, target, short, "VRAM keep thresholds (VICTORY_VRAM_KEEP_PCT), percent of the budget");
+-                (start, target, short)
+-            }
+-            _ => (88, 85, 95),
+-        }
+-    });
++    let (start, target, short) = vram_keep_marks();
+     if used < share(start) {
+         (KEPT_MS, u64::MAX)
+     } else if used < share(short) {
+@@ -188,6 +176,34 @@ pub(crate) fn vram_keep(budget: u64, used: u64) -> (u64, u64) {
+     }
+ }
+ 
++/// [`vram_keep`]'s marks, percent of the budget: where the pressure rule
++/// starts, what it frees down to, and where it takes copies idle 1.5 s.
++// (Lead, 2026-12-03, `VICTORY_VRAM_KEEP_PCT=start,target,short`, default 88,85,95) Series X city sits at about
++// 92 % of the card's budget, so the pressure rule ran the whole time (lead-xt-aside2-x-city: 233,079 copies let
++// go, 40,350 made again) and the outside review ties those sweeps to long frames; a test of starting later.
++// (M1) Also read by the housekeeping line, which printed fixed 88 / 85 % marks before.
++pub(crate) fn vram_keep_marks() -> (u64, u64, u64) {
++    static PCT: OnceLock<(u64, u64, u64)> = OnceLock::new();
++    *PCT.get_or_init(|| {
++        let marks = keep_marks(std::env::var("VICTORY_VRAM_KEEP_PCT").ok().as_deref());
++        if marks != (88, 85, 95) {
++            let (start, target, short) = marks;
++            tracing::warn!(start, target, short, "VRAM keep thresholds (VICTORY_VRAM_KEEP_PCT), percent of the budget");
++        }
++        marks
++    })
++}
++
++/// `VICTORY_VRAM_KEEP_PCT`'s text (`start,target,short`) as [`vram_keep_marks`]: 88,85,95 unless all three are
++/// given with target <= start <= short <= 100.
++fn keep_marks(given: Option<&str>) -> (u64, u64, u64) {
++    let given: Vec<u64> = given.map(|v| v.split(',').filter_map(|p| p.trim().parse().ok()).collect()).unwrap_or_default();
++    match given[..] {
++        [start, target, short] if target <= start && start <= short && short <= 100 => (start, target, short),
++        _ => (88, 85, 95),
++    }
++}
++
+ /// Effective idle timeout (in milliseconds) for VRAM-backed host textures,
+ /// scaled down under VRAM pressure. Never returns less than 1,000 ms so
+ /// handles not yet recorded into a list or slot remain protected.
+@@ -450,6 +466,8 @@ fn sweep() {
+     if !*ON.get_or_init(|| std::env::var_os("VICTORY_SWEEP").is_none_or(|v| v != "0")) {
+         return;
+     }
++    // (M1, `VICTORY_ROOM_SLICES`) The room rule's work, a piece at every submission up to its share of the frame.
++    crate::resource::room_slice();
+     static LAST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+     let now = now_ms();
+     let last = LAST.load(Ordering::Relaxed);
+@@ -14345,6 +14363,17 @@ mod batch {   // Batch::texture_due lives here; `mod tests` is already taken at
+         assert_eq!(vram_keep(0, 7).0, 5_000);
+     }
+ 
++    #[test]
++    fn keep_marks_take_three_ordered_percents() {
++        use super::keep_marks;
++        assert_eq!(keep_marks(None), (88, 85, 95));
++        assert_eq!(keep_marks(Some("90, 88,96")), (90, 88, 96));
++        // Out of order, too few, too many, past 100 or not numbers: the default.
++        for bad in ["85,88,95", "88,85", "88,85,95,99", "88,85,101", "a,b,c", ""] {
++            assert_eq!(keep_marks(Some(bad)), (88, 85, 95), "{bad}");
++        }
++    }
++
+     #[test]
+     fn ram_idle_ms_scales_with_pressure() {
+         let ram_idle_ms = |avail| super::ram_idle_for(avail, false);
+diff --git a/crates/victory-gpu/src/resource.rs b/crates/victory-gpu/src/resource.rs
+index f7ea9ac..1b9cae2 100644
+--- a/crates/victory-gpu/src/resource.rs
++++ b/crates/victory-gpu/src/resource.rs
+@@ -1301,6 +1301,11 @@ struct Hosted {
+     dead: std::sync::atomic::AtomicBool,
+     /// (coder K2) The free (`crate::host::moment`) whose reuse in place was last counted.
+     reused_at: std::sync::atomic::AtomicU64,
++    /// (M1) The tenth of a second (`crate::host::moment`'s low half, at least 1) its last host copy was let go;
++    /// 0 while it has one (or never had one let go).
++    gone_at: std::sync::atomic::AtomicU32,
++    /// (M1) How many times its host copy was made again after one was let go.
++    again: std::sync::atomic::AtomicU32,
+ }
+ 
+ /// (coder K2) Who let a host copy go: the idle sweep with no room needed, the room rule (a copy not under
+@@ -1321,6 +1326,74 @@ pub(crate) enum GoneBy {
+ pub(crate) static MADE_AGAIN_BY: [[std::sync::atomic::AtomicU64; 2]; 5] =
+     [const { [const { std::sync::atomic::AtomicU64::new(0) }; 2] }; 5];
+ 
++/// (M1) The edges, in seconds, of the age buckets of [`AGAIN_AFTER`] and [`ROOM_IDLE`]: up to 5, 10, 20, 40, 80,
++/// 160 and 320 s, and longer.
++const AGE_EDGES_S: [u64; 7] = [5, 10, 20, 40, 80, 160, 320];
++
++/// (M1) The bucket of [`AGE_EDGES_S`] an age of `tenths` tenths of a second falls in (0 to 7).
++#[cfg(any(windows, test))]
++fn age_bucket(tenths: u64) -> usize {
++    AGE_EDGES_S.iter().position(|&s| tenths <= s * 10).unwrap_or(AGE_EDGES_S.len())
++}
++
++/// (M1) Since the start: host copies made again, by how soon after their texture's last copy was let go
++/// ([`age_bucket`]). The owner's city play (lead-rec-owner-x-city) made 142,341 again of 442,229 let go, and the
++/// log could not say when.
++#[cfg(windows)]
++pub(crate) static AGAIN_AFTER: [std::sync::atomic::AtomicU64; 8] = [const { std::sync::atomic::AtomicU64::new(0) }; 8];
++
++/// (M1) Since the start: host copies made again for their texture's first time, second, third or fourth, fifth or later.
++#[cfg(windows)]
++pub(crate) static AGAIN_NTH: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
++
++/// (M1) Since the start: copies the room rule let go, by how long they had been idle ([`age_bucket`]).
++#[cfg(windows)]
++pub(crate) static ROOM_IDLE: [std::sync::atomic::AtomicU64; 8] = [const { std::sync::atomic::AtomicU64::new(0) }; 8];
++
++/// (M1) Since the start: copies the room rule let go that were themselves made again (count, bytes).
++#[cfg(windows)]
++pub(crate) static ROOM_REPEAT: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
++
++/// (M1) Since the start, the room rule's sweeps: how many; their microseconds whole (the table's lock, the scan,
++/// the order and the walk; `SWEPT_US` times the walk alone) and the longest; the entries in the order; those
++/// walked; of those, the ones that let nothing go (no copy any more, or held); the idle tenths of the last copy
++/// each sweep let go, summed; the entries in the order whose copy was made again ([`keep_key`]'s class).
++#[cfg(windows)]
++pub(crate) static ROOM_SWEEP: [std::sync::atomic::AtomicU64; 8] = [const { std::sync::atomic::AtomicU64::new(0) }; 8];
++
++/// (M1, `VICTORY_KEEP_AGAIN=K`, 2 to 64; unset, 0 or 1: off) Under the room rule a host copy whose texture's copy
++/// was let go before and made again goes as if it had been idle K times shorter: it proved it comes back, so the
++/// copies used once go first. The same bytes go (the rule's target is untouched) and the same minimum idle time
++/// holds, so new textures get the same room; only which idle copies go changes.
++#[cfg(windows)]
++fn keep_again() -> u64 {
++    static K: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
++    *K.get_or_init(|| {
++        let k = keep_again_from(std::env::var("VICTORY_KEEP_AGAIN").ok().as_deref());
++        if k > 1 {
++            tracing::warn!(k, "VICTORY_KEEP_AGAIN: under the room rule copies made again go as if idle K times shorter");
++        }
++        k
++    })
++}
++
++/// [`keep_again`]'s value from the switch's text: 1 (off) unless a number from 2 (64 at most).
++#[cfg(any(windows, test))]
++fn keep_again_from(given: Option<&str>) -> u64 {
++    given.and_then(|v| v.trim().parse::<u64>().ok()).map_or(1, |k| k.clamp(1, 64))
++}
++
++/// (M1) The room rule's order key of an idle host copy, the smallest going first: `used`, the tenth of a second
++/// of its last use; for a copy made again (`again`) with `keep` > 1, the tenth it would have been last used at
++/// had it been idle `keep` times shorter than it was by `now`.
++#[cfg(any(windows, test))]
++fn keep_key(used: u64, now: u64, again: bool, keep: u64) -> u64 {
++    if !again || keep <= 1 {
++        return used;
++    }
++    now - now.saturating_sub(used) / keep
++}
++
+ /// (coder K2) `VICTORY_GPU_ONLY_HOLD=1`: under room pressure the room rule takes copies under the GPU-only
+ /// rule only after every other idle copy (least recently used first), and the idle sweep keeps them (the
+ /// title's free ends them). `0` (default): they are left to the room rule's own order like any copy; the
+@@ -1779,6 +1852,8 @@ fn hosted(this: This, make: bool) -> Option<Made> {
+         return None;
+     }
+     let mut made = r.host.made.lock().unwrap_or_else(|e| e.into_inner());
++    // (M1, `VICTORY_ROOM_SLICES`) A copy of a texture the title fills made now: noted for the room rule's list.
++    let mut fresh = false;
+     if made.is_none() {
+         if !make || r.host.refused.load(Relaxed) {
+             return None;
+@@ -1882,15 +1957,35 @@ fn hosted(this: This, make: bool) -> Option<Made> {
+         }
+         // (coder K) A new copy: the lifetime rule holds for it again.
+         r.host.unruled.store(false, Relaxed);
+-        if r.host.gone.load(Relaxed) {
++        // (M1) Made again: its texture's last copy was let go (room rule, idle sweep, free, unmap: each stamps
++        // `gone_at`). A copy made in place of one with fewer levels ("grown", `REPLACED`) of a texture whose copy was
++        // let go some time before is not: it is counted apart ([`GROWN_AGAIN`]). `gone` stays set for good, so both
++        // were counted as made again before (keep-1's runs: ~20 % of "made again" were grown copies).
++        let gone_at = u64::from(r.host.gone_at.swap(0, Relaxed));
++        if r.host.gone.load(Relaxed) && gone_at == 0 {
++            GROWN_AGAIN[0].fetch_add(1, Relaxed);
++            GROWN_AGAIN[1].fetch_add(host.bytes, Relaxed);
++        } else if r.host.gone.load(Relaxed) {
+             host.remade.store(true, Relaxed);
+             KINDS[4].fetch_add(1, Relaxed);
+             KINDS[5].fetch_add(host.bytes, Relaxed);
+             let by = &MADE_AGAIN_BY[usize::from(r.host.gone_by.load(Relaxed)).min(4)];
+             by[0].fetch_add(1, Relaxed);
+             by[1].fetch_add(host.bytes, Relaxed);
++            // (M1) How soon after it was let go, and how often before.
++            let before = r.host.again.fetch_add(1, Relaxed);
++            let now = crate::host::moment() & 0xffff_ffff;
++            AGAIN_AFTER[age_bucket(now.saturating_sub(gone_at))].fetch_add(1, Relaxed);
++            AGAIN_NTH[match before {
++                0 => 0,
++                1 => 1,
++                2..=3 => 2,
++                _ => 3,
++            }]
++            .fetch_add(1, Relaxed);
+         }
+         KINDS[6].fetch_add(1, Relaxed);
++        fresh = host.filled;
+         *made = Some((std::sync::Arc::new(host), twin));
+         // (Fox V, `VICTORY_PAGE_MIGRATE`) A copy on pages knows its record.
+         if let Some((host, _)) = made.as_ref() {
+@@ -1907,7 +2002,13 @@ fn hosted(this: This, make: bool) -> Option<Made> {
+             crate::pagekinds::LIFE[10].fetch_add(1, Relaxed);
+         }
+     }
+-    made.clone()
++    let out = made.clone();
++    // (After the copy's lock: the list's own lock is never taken under a copy's.)
++    drop(made);
++    if fresh {
++        live_added(this as usize);
++    }
++    out
+ }
+ 
+ /// The host copy of title texture `this` if it is made, without making it
+@@ -2380,11 +2481,28 @@ fn sweep_used_zero() -> bool {
+ #[cfg(windows)]
+ pub(crate) fn let_go_idle() {
+     use std::sync::atomic::Ordering::Relaxed;
+-    const IDLE_FRAMES: u64 = 4;
+     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+     if !*ON.get_or_init(|| std::env::var_os("VICTORY_TEXTURE_SWEEP").is_none_or(|v| v != "0")) {
+         return;
+     }
++    // (M1) Every call's whole time, whatever it does (for the longest stall on the submitting thread).
++    let call_began = std::time::Instant::now();
++    let_go_idle_inner();
++    let us = call_began.elapsed().as_micros() as u64;
++    LOOK_WHOLE[0].fetch_add(1, Relaxed);
++    LOOK_WHOLE[1].fetch_add(us, Relaxed);
++    LOOK_WHOLE[2].fetch_max(us, Relaxed);
++}
++
++/// (M1) Since the start: calls of [`let_go_idle`], their microseconds whole, and the longest.
++#[cfg(windows)]
++pub(crate) static LOOK_WHOLE: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
++
++/// [`let_go_idle`]'s work.
++#[cfg(windows)]
++fn let_go_idle_inner() {
++    use std::sync::atomic::Ordering::Relaxed;
++    const IDLE_FRAMES: u64 = LET_GO_FRAMES;
+     // Copies replaced by ones with more levels, as any let go.
+     {
+         let mut replaced = REPLACED.lock().unwrap_or_else(|e| e.into_inner());
+@@ -2410,13 +2528,18 @@ pub(crate) fn let_go_idle() {
+     static KEEP: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+     let keep = *KEEP
+         .get_or_init(|| !matches!(std::env::var("VICTORY_TEXTURE_KEEP").as_deref(), Ok("0") | Ok("1")));
++    // (M1, `VICTORY_ROOM_SLICES`) The room rule's work in slices (not with the GPU-only hold or the heap-pack
++    // order, which keep the whole sweep): begun `lead` bytes before the start mark, toward the same target.
++    let (slice_us, lead) = room_slices();
++    let sliced = slice_us > 0 && !hold && !crate::pool::heap_pack().1;
+     let (idle_ms, most) = match memory {
+         Some([budget, used, ..]) if keep => {
+             let raw = used;
+             let used = used.saturating_sub(crate::pool::texture_room())
+                 + crate::shadow::card_room_kept()
+                 + targets_room_kept();
+-            let (idle_ms, most) = crate::host::vram_keep(budget, used);
++            let (idle_ms, most) =
++                if sliced { keep_early(budget, used, lead) } else { crate::host::vram_keep(budget, used) };
+             if most == u64::MAX { raw_guard(budget, raw).unwrap_or((idle_ms, most)) } else { (idle_ms, most) }
+         }
+         _ => (crate::host::vram_idle_ms(memory), u64::MAX),
+@@ -2426,9 +2549,26 @@ pub(crate) fn let_go_idle() {
+     // level of the same description (used again: re-filled in place) or they time out; under room pressure
+     // they are the first the room rule takes.
+     let freed_bytes = let_go_freed(most);
++    // (M1) Sliced: an episode of the room rule begins (unless one is under way) and a first piece runs now.
++    if sliced && by_room {
++        {
++            let mut episode = EPISODE.lock().unwrap_or_else(|e| e.into_inner());
++            if episode.is_none() && most > freed_bytes {
++                *episode = Some(Episode::new(idle_ms, most - freed_bytes, keep_again()));
++            }
++        }
++        room_slice();
++        return;
++    }
++    let zero_used = sweep_used_zero() || slice_us > 0;
+     // For the trail (`crate::host::trail`): how many went, their bytes,
+     // and the first one.
+     let (mut went, mut bytes, mut first) = (0u64, freed_bytes, None);
++    // (M1) The whole room sweep's time, from the table's lock on; and the tenth of a second now (`long_ago`'s).
++    let whole_began = std::time::Instant::now();
++    let now_tenths = crate::host::moment() & 0xffff_ffff;
++    let keep_again = keep_again();
++    let mut again_ordered = 0u64;
+     let all = textures();
+     // With a limit, the longest idle first.
+     let mut by_age: Vec<(u64, usize)> = Vec::new();
+@@ -2440,16 +2580,20 @@ pub(crate) fn let_go_idle() {
+             // SAFETY: as below.
+             let r = unsafe { &*(at as *const Resource) };
+             let used = r.host.used.load(Relaxed);
+-            if used != 0 && fills(&r.desc) && crate::host::long_ago(used, idle_ms, IDLE_FRAMES) {
++            if room_candidate(used, fills(&r.desc), || crate::host::long_ago(used, idle_ms, IDLE_FRAMES)) {
++                // (M1) Made again and holding its copy (a copy let go has its `gone_at` set again).
++                let again = r.host.again.load(Relaxed) > 0 && r.host.gone_at.load(Relaxed) == 0;
++                again_ordered += u64::from(again);
++                let key = keep_key(used & 0xffff_ffff, now_tenths, again, keep_again);
+                 match &occupancy {
+                     // Sparsest block first, the longest idle within a step.
+                     Some(o) => {
+                         let raw = r.host.made.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map_or(0, |(h, _)| {
+                             windows::core::Interface::as_raw(&h.texture) as usize
+                         });
+-                        ranked.push((o.rank(raw), used & 0xffff_ffff, at));
++                        ranked.push((o.rank(raw), key, at));
+                     }
+-                    None => by_age.push((used & 0xffff_ffff, at)),
++                    None => by_age.push((key, at)),
+                 }
+             }
+         }
+@@ -2477,52 +2621,23 @@ pub(crate) fn let_go_idle() {
+     let from = if part == PART { FROM.load(Relaxed) } else { 0 };
+     let mut looked = 0;
+     let began = std::time::Instant::now();
++    // (M1) The idle tenths of the last copy the room rule let go in this sweep.
++    let last_idle = std::cell::Cell::new(0u64);
+     // (coder K2) Lets `at`'s host copy go if it is idle and held by nothing else: its bytes.
+     let let_go = |at: usize, r: &Resource, by: GoneBy| -> Option<u64> {
+-        let gone = {
+-            let mut made = r.host.made.lock().unwrap_or_else(|e| e.into_inner());
+-            let idle = made.as_ref().is_some_and(|(host, _)| {
+-                crate::host::long_ago(r.host.used.load(Relaxed), idle_ms, IDLE_FRAMES)
+-                    && std::sync::Arc::strong_count(host) == 1
+-                    && crate::host::references(&host.texture) == 1
+-            });
+-            if idle {
+-                // Under the lock: the next use must not find the staging
+-                // state of the texture let go (it says "uploaded").
+-                crate::texture::unstage(at as This);
+-                r.host.wanted.store(u32::MAX, Relaxed);
+-                // (Fox port round 1, foxhound v0.8 `resource.rs:2413-2420`, their issue #12;
+-                // `VICTORY_SWEEP_USED_ZERO=1`.) Not used since: the looks pass it by
+-                // (`used == 0`) until a use makes its copy again (`host_copy` stamps it under
+-                // this lock). Kept, it stayed idle and every look over the line sorted and
+-                // locked it, finding nothing to let go: there a look cost 3 ms after a minute
+-                // and 14 ms after 30 (10 GB card).
+-                if sweep_used_zero() {
+-                    r.host.used.store(0, Relaxed);
++        match let_go_copy(at, r, by, idle_ms, now_tenths, by_room, zero_used, occupancy.as_ref()) {
++            Released::Gone(b, idle_tenths) => {
++                if by_room {
++                    last_idle.set(idle_tenths);
+                 }
+-                made.take()
+-            } else {
+-                None
++                // (M1) Out of the room rule's list as well (the table's lock is held, never a copy's).
++                if slice_us > 0 {
++                    live_forget(at);
++                }
++                Some(b)
+             }
+-        };
+-        let (host, _) = gone?;
+-        if let Some(o) = &occupancy
+-            && o.used_of(windows::core::Interface::as_raw(&host.texture) as usize).is_some_and(|u| u * 2 < 64 << 20)
+-        {
+-            crate::pool::PACKED[0].fetch_add(1, Relaxed);
+-            crate::pool::PACKED[1].fetch_add(host.bytes, Relaxed);
+-        }
+-        r.host.gone.store(true, Relaxed);
+-        r.host.gone_by.store(by as u8, Relaxed);
+-        KINDS[2].fetch_add(1, Relaxed);
+-        KINDS[3].fetch_add(host.bytes, Relaxed);
+-        if by_room {
+-            ROOM_LET_GO[0].fetch_add(1, Relaxed);
+-            ROOM_LET_GO[1].fetch_add(host.bytes, Relaxed);
+-        }
+-        let b = host.bytes;
+-        crate::host::retire(host);
+-        Some(b)
++            Released::Kept | Released::NoCopy => None,
++        }
+     };
+     // (coder K2, `VICTORY_GPU_ONLY_HOLD=1`) Idle copies under the rule the room rule passed over, in its
+     // order (least recently used first): taken only when the others did not make the room.
+@@ -2540,7 +2655,12 @@ pub(crate) fn let_go_idle() {
+         let r = unsafe { &*(at as *const Resource) };
+         // (Without its lock first: most were used lately or have none.)
+         let used = r.host.used.load(Relaxed);
+-        if used == 0 || !fills(&r.desc) || !crate::host::long_ago(used, idle_ms, IDLE_FRAMES) || crate::texture::host_wrote(at) {
++        if !room_walk_tries(
++            used,
++            fills(&r.desc),
++            || crate::host::long_ago(used, idle_ms, IDLE_FRAMES),
++            || crate::texture::host_wrote(at),
++        ) {
+             continue;
+         }
+         // Under the rule (asked only where it decides something: holding, or counting the room rule's).
+@@ -2600,6 +2720,16 @@ pub(crate) fn let_go_idle() {
+     }
+     if by_room {
+         ROOM_LET_GO[2].fetch_add(1, Relaxed);
++        // (M1) The whole sweep, the order and the walk.
++        let us = whole_began.elapsed().as_micros() as u64;
++        ROOM_SWEEP[0].fetch_add(1, Relaxed);
++        ROOM_SWEEP[1].fetch_add(us, Relaxed);
++        ROOM_SWEEP[2].fetch_max(us, Relaxed);
++        ROOM_SWEEP[3].fetch_add(by_age.len() as u64, Relaxed);
++        ROOM_SWEEP[4].fetch_add(looked as u64, Relaxed);
++        ROOM_SWEEP[5].fetch_add((looked as u64).saturating_sub(went), Relaxed);
++        ROOM_SWEEP[6].fetch_add(last_idle.get(), Relaxed);
++        ROOM_SWEEP[7].fetch_add(again_ordered, Relaxed);
+     }
+     SWEPT_US[0].fetch_add(1, Relaxed);
+     SWEPT_US[1].fetch_add(began.elapsed().as_micros() as u64, Relaxed);
+@@ -2615,6 +2745,434 @@ pub(crate) fn let_go_idle() {
+     }
+ }
+ 
++/// How many frames back a copy's last use must lie for the room rule or the idle sweep to let it go.
++const LET_GO_FRAMES: u64 = 4;
++
++/// (M1) What [`let_go_copy`] did with a texture's host copy.
++#[cfg(windows)]
++enum Released {
++    /// Let go: its bytes, and how long it had been idle (tenths of a second).
++    Gone(u64, u64),
++    /// Kept: used since, or held by a list or a slot.
++    Kept,
++    /// It has no host copy.
++    NoCopy,
++}
++
++/// (coder K2; M1: out of `let_go_idle`'s closure, unchanged, to be shared with [`room_slice`]) Lets `at`'s host copy
++/// go if it is idle (`idle_ms` and [`LET_GO_FRAMES`]) and held by nothing else, as `by`; `now_tenths` dates its idle
++/// time; `by_room` counts it as the room rule's; `zero_used` marks the texture unused (`VICTORY_SWEEP_USED_ZERO`);
++/// `occupancy` (`VICTORY_HEAP_PACK=1`) counts copies that empty a sparse block.
++#[cfg(windows)]
++#[allow(clippy::too_many_arguments)]
++fn let_go_copy(
++    at: usize,
++    r: &Resource,
++    by: GoneBy,
++    idle_ms: u64,
++    now_tenths: u64,
++    by_room: bool,
++    zero_used: bool,
++    occupancy: Option<&crate::pool::Occupancy>,
++) -> Released {
++    use std::sync::atomic::Ordering::Relaxed;
++    let idle_tenths;
++    let gone = {
++        let mut made = r.host.made.lock().unwrap_or_else(|e| e.into_inner());
++        let Some((host, _)) = made.as_ref() else {
++            return Released::NoCopy;
++        };
++        let used = r.host.used.load(Relaxed);
++        if !(crate::host::long_ago(used, idle_ms, LET_GO_FRAMES)
++            && std::sync::Arc::strong_count(host) == 1
++            && crate::host::references(&host.texture) == 1)
++        {
++            return Released::Kept;
++        }
++        idle_tenths = now_tenths.saturating_sub(used & 0xffff_ffff);
++        // Under the lock: the next use must not find the staging
++        // state of the texture let go (it says "uploaded").
++        crate::texture::unstage(at as This);
++        r.host.wanted.store(u32::MAX, Relaxed);
++        // (Fox port round 1, foxhound v0.8 `resource.rs:2413-2420`, their issue #12;
++        // `VICTORY_SWEEP_USED_ZERO=1`.) Not used since: the looks pass it by
++        // (`used == 0`) until a use makes its copy again (`host_copy` stamps it under
++        // this lock). Kept, it stayed idle and every look over the line sorted and
++        // locked it, finding nothing to let go: there a look cost 3 ms after a minute
++        // and 14 ms after 30 (10 GB card).
++        if zero_used {
++            r.host.used.store(0, Relaxed);
++        }
++        made.take()
++    };
++    let Some((host, _)) = gone else {
++        return Released::NoCopy;
++    };
++    if let Some(o) = occupancy
++        && o.used_of(windows::core::Interface::as_raw(&host.texture) as usize).is_some_and(|u| u * 2 < 64 << 20)
++    {
++        crate::pool::PACKED[0].fetch_add(1, Relaxed);
++        crate::pool::PACKED[1].fetch_add(host.bytes, Relaxed);
++    }
++    r.host.gone.store(true, Relaxed);
++    r.host.gone_by.store(by as u8, Relaxed);
++    // (M1) Let go now (for "made again, how soon").
++    r.host.gone_at.store(now_tenths.clamp(1, u64::from(u32::MAX)) as u32, Relaxed);
++    KINDS[2].fetch_add(1, Relaxed);
++    KINDS[3].fetch_add(host.bytes, Relaxed);
++    if by_room {
++        ROOM_LET_GO[0].fetch_add(1, Relaxed);
++        ROOM_LET_GO[1].fetch_add(host.bytes, Relaxed);
++        ROOM_IDLE[age_bucket(idle_tenths)].fetch_add(1, Relaxed);
++        if r.host.again.load(Relaxed) > 0 {
++            ROOM_REPEAT[0].fetch_add(1, Relaxed);
++            ROOM_REPEAT[1].fetch_add(host.bytes, Relaxed);
++        }
++    }
++    let b = host.bytes;
++    crate::host::retire(host);
++    Released::Gone(b, idle_tenths)
++}
++
++/// (M1, `VICTORY_ROOM_SLICES=<us>[,<lead MB>]`; unset or 0: off) The room rule's work in slices: no more than `us`
++/// microseconds of the submitting thread a frame, a piece before each submission (`crate::host::sweep`), begun
++/// `lead` MB (default 128) before the start mark so the marks still hold while the slices run. The victims and their
++/// order are the whole sweep's (a list of the copies alive in place of every title texture, ordered the same way:
++/// see `keep_tests::slices_let_go_what_the_whole_sweep_does`); `VICTORY_SWEEP_USED_ZERO`'s marking comes with it.
++/// keep-1's whole room sweep: 43 ms on average, 70 ms at worst, once every ~15 s (mk-keep-off-x-city).
++/// Returns (microseconds a frame, lead bytes); (0, 0) off.
++#[cfg(windows)]
++fn room_slices() -> (u64, u64) {
++    static SET: std::sync::OnceLock<(u64, u64)> = std::sync::OnceLock::new();
++    *SET.get_or_init(|| {
++        let set = room_slices_from(std::env::var("VICTORY_ROOM_SLICES").ok().as_deref());
++        if set.0 > 0 {
++            tracing::warn!(
++                us = set.0,
++                lead_mb = set.1 >> 20,
++                "VICTORY_ROOM_SLICES: the room rule lets go in slices of at most this much of a frame, begun this far before its start mark"
++            );
++        }
++        set
++    })
++}
++
++/// [`room_slices`] from the switch's text: (microseconds a frame, at most 20,000; lead bytes, at most 2 GiB).
++#[cfg(any(windows, test))]
++fn room_slices_from(given: Option<&str>) -> (u64, u64) {
++    let mut parts = given.unwrap_or("").split(',').map(|p| p.trim().parse::<u64>().ok());
++    let us = parts.next().flatten().unwrap_or(0).min(20_000);
++    let lead_mb = parts.next().flatten().unwrap_or(128).min(2048);
++    if us == 0 { (0, 0) } else { (us, lead_mb << 20) }
++}
++
++/// (M1) [`crate::host::vram_keep`] for the slices: past the start mark the same; under it, by `lead` bytes or less,
++/// the start mark's idle time and the bytes down to the same target (`used` less the target mark).
++#[cfg(any(windows, test))]
++fn keep_early(budget: u64, used: u64, lead: u64) -> (u64, u64) {
++    let (ms, most) = crate::host::vram_keep(budget, used);
++    if most != u64::MAX || lead == 0 {
++        return (ms, most);
++    }
++    match crate::host::vram_keep(budget, used.saturating_add(lead)) {
++        (early_ms, early) if early != u64::MAX && early > lead => (early_ms, early - lead),
++        _ => (ms, most),
++    }
++}
++
++/// (M1) Whether a title texture goes into the room rule's order (the whole sweep's test, and the slices'); `idle`
++/// is asked only when the others hold, as before.
++#[cfg(any(windows, test))]
++fn room_candidate(used: u64, fills: bool, idle: impl FnOnce() -> bool) -> bool {
++    used != 0 && fills && idle()
++}
++
++/// (M1) Whether the room rule's walk tries to let a texture's copy go (the whole sweep's test, and the slices');
++/// `idle` and `host_wrote` (a global lock) are asked only when what comes before holds, as before.
++#[cfg(any(windows, test))]
++fn room_walk_tries(used: u64, fills: bool, idle: impl FnOnce() -> bool, host_wrote: impl FnOnce() -> bool) -> bool {
++    used != 0 && fills && idle() && !host_wrote()
++}
++
++/// (M1) Sorted runs of (order key, address), handed out smallest first: the order of all of them sorted at once
++/// (keys with distinct addresses are distinct), without one sort of tens of thousands on the submitting thread.
++#[cfg(any(windows, test))]
++#[derive(Default)]
++struct Merged {
++    runs: Vec<Vec<(u64, usize)>>,
++    next: Vec<usize>,
++    heads: std::collections::BinaryHeap<std::cmp::Reverse<(u64, usize, usize)>>,
++    len: usize,
++}
++
++#[cfg(any(windows, test))]
++impl Merged {
++    /// Adds a run (sorted here). All runs come before the first [`Self::pop`].
++    fn add(&mut self, mut run: Vec<(u64, usize)>) {
++        if run.is_empty() {
++            return;
++        }
++        run.sort_unstable();
++        self.len += run.len();
++        self.heads.push(std::cmp::Reverse((run[0].0, run[0].1, self.runs.len())));
++        self.next.push(1);
++        self.runs.push(run);
++    }
++
++    fn pop(&mut self) -> Option<(u64, usize)> {
++        let std::cmp::Reverse((key, at, i)) = self.heads.pop()?;
++        let j = self.next[i];
++        if let Some(&(k, a)) = self.runs[i].get(j) {
++            self.next[i] = j + 1;
++            self.heads.push(std::cmp::Reverse((k, a, i)));
++        }
++        Some((key, at))
++    }
++}
++
++/// (M1) The gathered entries a run holds before it is sorted and merged (a sort of this many fits in a slice).
++const RUN: usize = 4096;
++
++/// (M1, `VICTORY_ROOM_SLICES`) The title textures the title fills that have a host copy, by address: the room rule's
++/// slices look at these instead of every title texture (~400,000 in a city run, most without a copy; 150,000 of the
++/// 159,000 walked a sweep in mk-keep-off-x-city had none). A copy made goes to [`ADDED`] first (its maker holds the
++/// copy's lock, and this lock is never taken under one) and joins at the next slice; a texture leaves both before it
++/// is freed (`Drop for Resource`, [`live_forget`]) under this lock, and a slice reads only textures it finds here
++/// while it holds it. An entry whose copy went another way is dropped when a slice meets it.
++#[cfg(windows)]
++static LIVE: std::sync::Mutex<std::collections::BTreeSet<usize>> = std::sync::Mutex::new(std::collections::BTreeSet::new());
++
++/// (M1) Copies made since the last slice, for [`LIVE`]. Nothing else is locked under its lock.
++#[cfg(windows)]
++static ADDED: std::sync::Mutex<Vec<usize>> = std::sync::Mutex::new(Vec::new());
++
++/// (M1) A copy of texture `at` (one the title fills) was made: for [`LIVE`].
++#[cfg(windows)]
++fn live_added(at: usize) {
++    if room_slices().0 > 0 {
++        ADDED.lock().unwrap_or_else(|e| e.into_inner()).push(at);
++    }
++}
++
++/// (M1) Texture `at` leaves [`LIVE`] (its copy went, or it is freed). Not under a copy's lock.
++#[cfg(windows)]
++fn live_forget(at: usize) {
++    if room_slices().0 == 0 {
++        return;
++    }
++    let mut live = LIVE.lock().unwrap_or_else(|e| e.into_inner());
++    live.remove(&at);
++    let mut added = ADDED.lock().unwrap_or_else(|e| e.into_inner());
++    if !added.is_empty() {
++        added.retain(|&a| a != at);
++    }
++}
++
++/// (M1) One episode of the room rule in slices: what the whole sweep decided at once (`idle_ms`, `most`), gathered
++/// and let go a piece at a time.
++#[cfg(windows)]
++struct Episode {
++    idle_ms: u64,
++    most: u64,
++    keep: u64,
++    bytes: u64,
++    /// The next address of [`LIVE`] to look at; `None` once all are gathered.
++    gather: Option<usize>,
++    run: Vec<(u64, usize)>,
++    order: Merged,
++    again_ordered: u64,
++    walked: u64,
++    empty: u64,
++    went: u64,
++    last_idle: u64,
++    began_frame: u64,
++    us: u64,
++}
++
++#[cfg(windows)]
++impl Episode {
++    fn new(idle_ms: u64, most: u64, keep: u64) -> Self {
++        Self {
++            idle_ms,
++            most,
++            keep,
++            bytes: 0,
++            gather: Some(0),
++            run: Vec::new(),
++            order: Merged::default(),
++            again_ordered: 0,
++            walked: 0,
++            empty: 0,
++            went: 0,
++            last_idle: 0,
++            began_frame: crate::frame::current(),
++            us: 0,
++        }
++    }
++}
++
++/// (M1) The room rule's episode under way, if any.
++#[cfg(windows)]
++static EPISODE: std::sync::Mutex<Option<Episode>> = std::sync::Mutex::new(None);
++
++/// (M1) Since the start, the slices: calls that worked on an episode, their microseconds, the longest call (any,
++/// with the list's upkeep), episodes ended, frames they spanned, pieces stopped by the frame's share.
++#[cfg(windows)]
++pub(crate) static SLICES: [std::sync::atomic::AtomicU64; 6] = [const { std::sync::atomic::AtomicU64::new(0) }; 6];
++
++/// (M1, `VICTORY_ROOM_SLICES`) A piece of the room rule's episode, before a submission starts, by the thread that
++/// submits (`crate::host::sweep`, and `let_go_idle` when an episode begins): copies made since join [`LIVE`]; then,
++/// within what is left of this frame's share, the episode gathers its candidates from [`LIVE`] into sorted runs, or
++/// lets go of the merged order's next ones, exactly as the whole sweep walks its order, until `most` bytes went.
++#[cfg(windows)]
++pub(crate) fn room_slice() {
++    use std::sync::atomic::Ordering::Relaxed;
++    let (cap, _) = room_slices();
++    if cap == 0 {
++        return;
++    }
++    static FRAME: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(u64::MAX);
++    static SPENT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
++    let began = std::time::Instant::now();
++    let frame = crate::frame::current();
++    if FRAME.swap(frame, Relaxed) != frame {
++        SPENT.store(0, Relaxed);
++    }
++    let mut episode = EPISODE.lock().unwrap_or_else(|e| e.into_inner());
++    let mut live = LIVE.lock().unwrap_or_else(|e| e.into_inner());
++    {
++        let mut added = ADDED.lock().unwrap_or_else(|e| e.into_inner());
++        live.extend(added.drain(..));
++    }
++    let spent = SPENT.load(Relaxed);
++    let worked = match episode.as_mut() {
++        Some(e) if spent < cap => {
++            let budget = cap - spent;
++            let over = || began.elapsed().as_micros() as u64 >= budget;
++            let now_tenths = crate::host::moment() & 0xffff_ffff;
++            let mut stopped = false;
++            if let Some(from) = e.gather {
++                let mut next = None;
++                for (n, &at) in live.range(from..).enumerate() {
++                    if n > 0 && n % 32 == 0 && over() {
++                        next = Some(at);
++                        break;
++                    }
++                    // SAFETY: in the list under its lock: not freed (`Drop for Resource` takes it out under it first).
++                    let r = unsafe { &*(at as *const Resource) };
++                    let used = r.host.used.load(Relaxed);
++                    if room_candidate(used, fills(&r.desc), || crate::host::long_ago(used, e.idle_ms, LET_GO_FRAMES)) {
++                        let again = r.host.again.load(Relaxed) > 0 && r.host.gone_at.load(Relaxed) == 0;
++                        e.again_ordered += u64::from(again);
++                        e.run.push((keep_key(used & 0xffff_ffff, now_tenths, again, e.keep), at));
++                        if e.run.len() >= RUN {
++                            e.order.add(std::mem::take(&mut e.run));
++                        }
++                    }
++                }
++                e.gather = next;
++                if next.is_none() {
++                    e.order.add(std::mem::take(&mut e.run));
++                } else {
++                    stopped = true;
++                }
++            }
++            let mut done = false;
++            if e.gather.is_none() {
++                let mut n = 0u64;
++                loop {
++                    if e.bytes >= e.most {
++                        done = true;
++                        break;
++                    }
++                    if n > 0 && n % 8 == 0 && over() {
++                        stopped = true;
++                        break;
++                    }
++                    n += 1;
++                    let Some((_, at)) = e.order.pop() else {
++                        done = true;
++                        break;
++                    };
++                    e.walked += 1;
++                    if !live.contains(&at) {
++                        e.empty += 1;
++                        continue;
++                    }
++                    // SAFETY: as above.
++                    let r = unsafe { &*(at as *const Resource) };
++                    let used = r.host.used.load(Relaxed);
++                    if !room_walk_tries(
++                        used,
++                        fills(&r.desc),
++                        || crate::host::long_ago(used, e.idle_ms, LET_GO_FRAMES),
++                        || crate::texture::host_wrote(at),
++                    ) {
++                        e.empty += 1;
++                        continue;
++                    }
++                    match let_go_copy(at, r, GoneBy::Room, e.idle_ms, now_tenths, true, true, None) {
++                        Released::Gone(b, idle) => {
++                            live.remove(&at);
++                            e.bytes += b;
++                            e.went += 1;
++                            e.last_idle = idle;
++                        }
++                        Released::NoCopy => {
++                            live.remove(&at);
++                            e.empty += 1;
++                        }
++                        Released::Kept => e.empty += 1,
++                    }
++                }
++            }
++            Some((done, stopped))
++        }
++        _ => None,
++    };
++    drop(live);
++    let us = began.elapsed().as_micros() as u64;
++    SLICES[2].fetch_max(us, Relaxed);
++    let Some((done, stopped)) = worked else {
++        return;
++    };
++    SPENT.fetch_add(us, Relaxed);
++    SLICES[0].fetch_add(1, Relaxed);
++    SLICES[1].fetch_add(us, Relaxed);
++    if stopped {
++        SLICES[5].fetch_add(1, Relaxed);
++    }
++    let Some(e) = episode.as_mut() else {
++        return;
++    };
++    e.us += us;
++    if done {
++        let e = episode.take().expect("the episode under way");
++        drop(episode);
++        ROOM_LET_GO[2].fetch_add(1, Relaxed);
++        ROOM_SWEEP[0].fetch_add(1, Relaxed);
++        ROOM_SWEEP[1].fetch_add(e.us, Relaxed);
++        ROOM_SWEEP[2].fetch_max(e.us, Relaxed);
++        ROOM_SWEEP[3].fetch_add(e.order.len as u64, Relaxed);
++        ROOM_SWEEP[4].fetch_add(e.walked, Relaxed);
++        ROOM_SWEEP[5].fetch_add(e.empty, Relaxed);
++        ROOM_SWEEP[6].fetch_add(e.last_idle, Relaxed);
++        ROOM_SWEEP[7].fetch_add(e.again_ordered, Relaxed);
++        SLICES[3].fetch_add(1, Relaxed);
++        SLICES[4].fetch_add(frame.saturating_sub(e.began_frame) + 1, Relaxed);
++        if e.went > 0 {
++            crate::host::trail(|| {
++                format!("room slices: {} host copies of textures the title fills let go ({} KiB) in an episode", e.went, e.bytes >> 10)
++            });
++        }
++    }
++}
++
++/// (M1) Since the start: copies made in place of a copy with fewer levels ("grown") of a texture whose copy was let go
++/// before (count, bytes); not made again (before keep-2 they were counted as made again).
++#[cfg(windows)]
++pub(crate) static GROWN_AGAIN: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
++
+ /// (coder K, `VICTORY_GPU_ONLY=1`, F25; K2: dead, not destroyed) The copies of placed textures that start in a
+ /// level the title freed (0x1403716a0) on GPU-only pages are marked dead, not released: the slab hands the same
+ /// address out again to a level of the same size class moments later (run-153: two thirds of all copies made
+@@ -2714,6 +3272,7 @@ fn let_go_freed(most: u64) -> u64 {
+             if let Some((host, _)) = gone {
+                 r.host.gone.store(true, Relaxed);
+                 r.host.gone_by.store(GoneBy::Free as u8, Relaxed);
++                r.host.gone_at.store((crate::host::moment() & 0xffff_ffff).clamp(1, u64::from(u32::MAX)) as u32, Relaxed);
+                 r.host.dead.store(false, Relaxed);
+                 r.host.spared.store(false, Relaxed);
+                 r.host.unruled.store(false, Relaxed);
+@@ -3109,6 +3668,7 @@ fn let_go_unmapped() {
+             if let Some((host, _)) = gone {
+                 r.host.gone.store(true, Relaxed);
+                 r.host.gone_by.store(GoneBy::Unmap as u8, Relaxed);
++                r.host.gone_at.store((crate::host::moment() & 0xffff_ffff).clamp(1, u64::from(u32::MAX)) as u32, Relaxed);
+                 KINDS[2].fetch_add(1, Relaxed);
+                 KINDS[3].fetch_add(host.bytes, Relaxed);
+                 went += 1;
+@@ -3158,6 +3718,236 @@ mod exact_tests {
+     }
+ }
+ 
++#[cfg(test)]
++mod keep_tests {
++    use super::{
++        LET_GO_FRAMES, Merged, age_bucket, keep_again_from, keep_early, keep_key, room_candidate, room_slices_from,
++        room_walk_tries,
++    };
++    use crate::host::long_ago_at;
++    use std::collections::{BTreeSet, HashMap};
++
++    /// A title texture as the room rule sees it.
++    struct Seen {
++        at: usize,
++        used: u64,
++        fills: bool,
++        copy: bool,
++        held: bool,
++        wrote: bool,
++        bytes: u64,
++    }
++
++    fn next(state: &mut u64) -> u64 {
++        *state ^= *state << 13;
++        *state ^= *state >> 7;
++        *state ^= *state << 17;
++        *state
++    }
++
++    /// The whole sweep as `let_go_idle` runs it under the room rule today: every title texture is looked at, those
++    /// `room_candidate` takes are sorted by (key, address) and walked until `most` bytes went; a copy goes when the
++    /// walk tries it and nothing holds it.
++    fn whole(all: &[Seen], now: u64, idle_ms: u64, most: u64) -> Vec<usize> {
++        let by_at: HashMap<usize, &Seen> = all.iter().map(|t| (t.at, t)).collect();
++        let idle = |t: &Seen| long_ago_at(t.used, now, idle_ms, LET_GO_FRAMES);
++        let mut by_age: Vec<(u64, usize)> = all
++            .iter()
++            .filter(|t| room_candidate(t.used, t.fills, || idle(t)))
++            .map(|t| (keep_key(t.used & 0xffff_ffff, now & 0xffff_ffff, false, 1), t.at))
++            .collect();
++        by_age.sort_unstable();
++        let (mut bytes, mut out) = (0, Vec::new());
++        for (_, at) in by_age {
++            if bytes >= most {
++                break;
++            }
++            let t = by_at[&at];
++            if room_walk_tries(t.used, t.fills, || idle(t), || t.wrote) && t.copy && !t.held {
++                out.push(at);
++                bytes += t.bytes;
++            }
++        }
++        out
++    }
++
++    /// The slices (`room_slice`): only the list of copies (`LIVE`, with stale entries) is gathered, `piece` entries
++    /// at a time in address order, into runs of `run_len` that are merged, then walked the same way.
++    fn sliced(all: &[Seen], live: &BTreeSet<usize>, now: u64, idle_ms: u64, most: u64, piece: usize, run_len: usize) -> Vec<usize> {
++        let by_at: HashMap<usize, &Seen> = all.iter().map(|t| (t.at, t)).collect();
++        let idle = |t: &Seen| long_ago_at(t.used, now, idle_ms, LET_GO_FRAMES);
++        let (mut order, mut run, mut from) = (Merged::default(), Vec::new(), Some(0usize));
++        while let Some(f) = from {
++            from = None;
++            for (n, &at) in live.range(f..).enumerate() {
++                if n == piece {
++                    from = Some(at);
++                    break;
++                }
++                let t = by_at[&at];
++                if room_candidate(t.used, t.fills, || idle(t)) {
++                    run.push((keep_key(t.used & 0xffff_ffff, now & 0xffff_ffff, false, 1), at));
++                    if run.len() >= run_len {
++                        order.add(std::mem::take(&mut run));
++                    }
++                }
++            }
++        }
++        order.add(run);
++        let (mut bytes, mut out) = (0, Vec::new());
++        while bytes < most {
++            let Some((_, at)) = order.pop() else { break };
++            let t = by_at[&at];
++            if room_walk_tries(t.used, t.fills, || idle(t), || t.wrote) && t.copy && !t.held {
++                out.push(at);
++                bytes += t.bytes;
++            }
++        }
++        out
++    }
++
++    #[test]
++    fn slices_let_go_what_the_whole_sweep_does() {
++        // Now: frame 1000, 100,000 tenths of a second in.
++        let now = (1000u64 << 32) | 100_000;
++        for seed in [1u64, 7, 0x5eed, 0xdead_beef] {
++            let mut s = seed;
++            let mut seen = BTreeSet::new();
++            let mut all = Vec::new();
++            while all.len() < 3000 {
++                let at = 0x10_0000 + (next(&mut s) % 1_000_000) as usize * 0x100;
++                if !seen.insert(at) {
++                    continue;
++                }
++                // Few distinct tenths (ties broken by the address), some used within 5 s or 4 frames, some never.
++                let used = if next(&mut s) % 10 == 0 {
++                    0
++                } else {
++                    ((1000 - next(&mut s) % 40) << 32) | (100_000 - next(&mut s) % 400)
++                };
++                all.push(Seen {
++                    at,
++                    used,
++                    fills: next(&mut s) % 10 != 0,
++                    copy: next(&mut s) % 20 < 11,
++                    held: next(&mut s) % 7 == 0,
++                    wrote: next(&mut s) % 30 == 0,
++                    bytes: 1 + next(&mut s) % (1 << 20),
++                });
++            }
++            // The list: every texture with a copy, and some whose copy went another way.
++            let live: BTreeSet<usize> =
++                all.iter().filter(|t| t.copy || next(&mut s) % 20 == 0).map(|t| t.at).collect();
++            let total: u64 = all.iter().map(|t| t.bytes).sum();
++            for most in [0, 1, 300_000, total / 5, total / 2, u64::MAX] {
++                let want = whole(&all, now, 5_000, most);
++                for (piece, run_len) in [(1, 1), (5, 3), (64, 7), (1_000, 4096), (usize::MAX, 4096)] {
++                    assert_eq!(sliced(&all, &live, now, 5_000, most, piece, run_len), want, "seed {seed} most {most} piece {piece}");
++                }
++            }
++            // And with the short idle time (past 95 %).
++            assert_eq!(sliced(&all, &live, now, 1_500, total / 3, 17, 5), whole(&all, now, 1_500, total / 3));
++        }
++    }
++
++    #[test]
++    fn merged_runs_come_out_as_one_sort() {
++        let mut s = 99u64;
++        let mut all: Vec<(u64, usize)> = (0..5000).map(|i| (next(&mut s) % 50, i * 16)).collect();
++        let mut m = Merged::default();
++        for chunk in all.chunks(37) {
++            m.add(chunk.to_vec());
++        }
++        m.add(Vec::new());
++        assert_eq!(m.len, 5000);
++        all.sort_unstable();
++        let out: Vec<_> = std::iter::from_fn(|| m.pop()).collect();
++        assert_eq!(out, all);
++    }
++
++    #[test]
++    fn room_slices_switch_reads_us_and_lead() {
++        assert_eq!(room_slices_from(None), (0, 0));
++        assert_eq!(room_slices_from(Some("0")), (0, 0));
++        assert_eq!(room_slices_from(Some("0,256")), (0, 0));
++        assert_eq!(room_slices_from(Some("x")), (0, 0));
++        assert_eq!(room_slices_from(Some("1000")), (1000, 128 << 20));
++        assert_eq!(room_slices_from(Some(" 500 , 64 ")), (500, 64 << 20));
++        assert_eq!(room_slices_from(Some("99999,99999")), (20_000, 2048 << 20));
++    }
++
++    #[test]
++    fn slices_begin_early_toward_the_same_target() {
++        // Default marks 88 / 85 / 95 % (no VICTORY_VRAM_KEEP_PCT in tests).
++        let gib = 1u64 << 30;
++        let budget = 100 * gib;
++        // Past the start mark: as the whole sweep.
++        assert_eq!(keep_early(budget, 90 * gib, gib), (5_000, 5 * gib));
++        assert_eq!(keep_early(budget, 96 * gib, gib), (1_500, 11 * gib));
++        // Within `lead` under it: begun now, the start mark's idle time, down to the same 85 %.
++        assert_eq!(keep_early(budget, 87 * gib + gib / 2, gib), (5_000, 2 * gib + gib / 2));
++        // Further under it, or no lead: nothing yet.
++        assert_eq!(keep_early(budget, 86 * gib, gib).1, u64::MAX);
++        assert_eq!(keep_early(budget, 87 * gib + gib / 2, 0).1, u64::MAX);
++    }
++
++    #[test]
++    fn keep_again_is_off_unless_two_or_more() {
++        assert_eq!(keep_again_from(None), 1);
++        for off in ["", "0", "1", "x", "-3", "2.5"] {
++            assert_eq!(keep_again_from(Some(off)), 1, "{off}");
++        }
++        assert_eq!(keep_again_from(Some(" 4 ")), 4);
++        assert_eq!(keep_again_from(Some("1000")), 64);
++    }
++
++    #[test]
++    fn off_or_not_made_again_keeps_the_old_order() {
++        // Tenths of a second: the last use, now.
++        for keep in [0, 1, 4] {
++            assert_eq!(keep_key(1_000, 2_000, false, keep), 1_000);
++        }
++        assert_eq!(keep_key(1_000, 2_000, true, 0), 1_000);
++        assert_eq!(keep_key(1_000, 2_000, true, 1), 1_000);
++    }
++
++    #[test]
++    fn a_copy_made_again_goes_as_if_idle_k_times_shorter() {
++        let now = 10_000;
++        // Made again, idle 40 s, K = 4: ranks with a copy used once idle 10 s.
++        assert_eq!(keep_key(now - 400, now, true, 4), now - 100);
++        // So the copy used once idle 20 s goes first, the one idle 5 s after it.
++        let mut order = [
++            (keep_key(now - 400, now, true, 4), 'a'),
++            (keep_key(now - 200, now, false, 4), 'b'),
++            (keep_key(now - 50, now, false, 4), 'c'),
++        ];
++        order.sort_unstable();
++        assert_eq!(order.map(|(_, n)| n), ['b', 'a', 'c']);
++        // Past K times the others' idle time it still goes first: kept longer, not for ever.
++        assert!(keep_key(now - 9_000, now, true, 4) < keep_key(now - 2_000, now, false, 4));
++        // A last use "after now" (clocks of two threads) cannot underflow.
++        assert_eq!(keep_key(now + 5, now, true, 4), now);
++        assert_eq!(keep_key(5, 0, true, 4), 0);
++    }
++
++    #[test]
++    fn ages_fall_in_their_buckets() {
++        // Edges 5, 10, 20, 40, 80, 160, 320 s, in tenths; an edge is in the bucket below it.
++        assert_eq!(age_bucket(0), 0);
++        assert_eq!(age_bucket(50), 0);
++        assert_eq!(age_bucket(51), 1);
++        assert_eq!(age_bucket(100), 1);
++        assert_eq!(age_bucket(150), 2);
++        assert_eq!(age_bucket(400), 3);
++        assert_eq!(age_bucket(799), 4);
++        assert_eq!(age_bucket(1_600), 5);
++        assert_eq!(age_bucket(3_200), 6);
++        assert_eq!(age_bucket(3_201), 7);
++        assert_eq!(age_bucket(u64::MAX), 7);
++    }
++}
++
+ /// (Fox port C, from victory-dev) Once every five seconds, from the sweep:
+ /// one line of what the layer holds and gave back, in our tree's wording
+ /// (scripts read "card N MB in use (N MB counting free heap space) of N MB",
+@@ -3166,7 +3956,8 @@ mod exact_tests {
+ /// `VICTORY_HOUSEKEEPING_LOG=0`: none. In this base: "in use" is the net
+ /// use the room rule goes by (`vram_keep`: the system's count less the free
+ /// space of our texture blocks, plus room kept for buffer copies and
+-/// targets), high / low are its 88 % / 85 % marks, "let go for room" is
++/// targets), high / low are its start and target marks (88 % / 85 % unless
++/// `VICTORY_VRAM_KEEP_PCT` says others), "let go for room" is
+ /// every copy the sweep let go (room rule and real unmaps), and there is no
+ /// out-of-memory fallback (0; refused allocations are in `residency`).
+ #[cfg(windows)]
+@@ -3191,6 +3982,8 @@ pub(crate) fn housekeeping() {
+     let [budget, raw] = memory.map_or([0, 0], |v| [v[0], v[1]]);
+     let net = raw.saturating_sub(crate::pool::texture_room()) + crate::shadow::card_room_kept() + targets_room_kept();
+     let share = |percent: u64| budget / 100 * percent;
++    // (M1) The rule's own marks (`VICTORY_VRAM_KEEP_PCT`); the line said 88 / 85 % whatever they were.
++    let (start_pct, target_pct, short_pct) = crate::host::vram_keep_marks();
+     let [windows, window_bytes] = crate::shadow::windows_alive();
+     let [_, windows_gone_bytes] = crate::shadow::windows_let_go();
+     let [unmapped_windows, unmapped_window_bytes] =
+@@ -3210,8 +4003,8 @@ pub(crate) fn housekeeping() {
+         mb(net),
+         mb(raw),
+         mb(budget),
+-        mb(share(88)),
+-        mb(share(85)),
++        mb(share(start_pct)),
++        mb(share(target_pct)),
+         mb(KINDS[1].load(Relaxed)),
+         mb(gone_now),
+         mb(gone_since),
+@@ -3275,6 +4068,67 @@ pub(crate) fn housekeeping() {
+             mb(by[4][1]),
+         );
+     }
++    // (M1) The room rule's picks and their cost, and how soon and how often what it let go came back.
++    {
++        let load = |a: &[std::sync::atomic::AtomicU64]| a.iter().map(|x| x.load(Relaxed)).collect::<Vec<u64>>();
++        let [sweeps, us, longest, ordered, walked, empty, cut, again_ordered]: [u64; 8] =
++            std::array::from_fn(|i| ROOM_SWEEP[i].load(Relaxed));
++        let per = |x: u64| x / sweeps.max(1);
++        let ages = |v: Vec<u64>| {
++            let mut s = String::new();
++            for (i, n) in v.iter().enumerate() {
++                if i > 0 {
++                    s.push_str(", ");
++                }
++                match AGE_EDGES_S.get(i) {
++                    Some(edge) => s.push_str(&format!("<={edge} s {n}")),
++                    None => s.push_str(&format!(">{} s {n}", AGE_EDGES_S[AGE_EDGES_S.len() - 1])),
++                }
++            }
++            s
++        };
++        let nth = load(&AGAIN_NTH[..]);
++        tracing::info!(
++            "memory housekeeping, the room rule's picks (engineer M1; VICTORY_KEEP_AGAIN={}; marks {start_pct} / {target_pct} / \
++             {short_pct} %), since the start: room sweeps {sweeps}, {:.1} ms each whole (table lock, scan, order, walk), the longest \
++             {:.1} ms; per sweep {} in the order ({} of them copies made again), {} walked, {} of those let nothing go (no copy or \
++             held); the last one let go idle {:.1} s on average; let go by how long idle: {}; of them copies made again before {} \
++             ({} MB); made again by how soon after the copy was let go: {}; made again for the 1st time {}, 2nd {}, 3rd-4th {}, \
++             5th or later {}; grown in place of a copy of a texture let go before (not made again) {} ({} MB); slices \
++             (VICTORY_ROOM_SLICES={} us a frame, begun {} MB early): {} pieces, {:.1} ms in all, the longest call {:.2} ms, \
++             {} episodes over {} frames, {} pieces stopped by the frame's share; let_go_idle calls {}, {:.2} ms each, the \
++             longest {:.1} ms",
++            keep_again(),
++            us as f64 / 1e3 / sweeps.max(1) as f64,
++            longest as f64 / 1e3,
++            per(ordered),
++            per(again_ordered),
++            per(walked),
++            per(empty),
++            cut as f64 / 10.0 / sweeps.max(1) as f64,
++            ages(load(&ROOM_IDLE[..])),
++            ROOM_REPEAT[0].load(Relaxed),
++            mb(ROOM_REPEAT[1].load(Relaxed)),
++            ages(load(&AGAIN_AFTER[..])),
++            nth[0],
++            nth[1],
++            nth[2],
++            nth[3],
++            GROWN_AGAIN[0].load(Relaxed),
++            mb(GROWN_AGAIN[1].load(Relaxed)),
++            room_slices().0,
++            room_slices().1 >> 20,
++            SLICES[0].load(Relaxed),
++            SLICES[1].load(Relaxed) as f64 / 1e3,
++            SLICES[2].load(Relaxed) as f64 / 1e3,
++            SLICES[3].load(Relaxed),
++            SLICES[4].load(Relaxed),
++            SLICES[5].load(Relaxed),
++            LOOK_WHOLE[0].load(Relaxed),
++            LOOK_WHOLE[1].load(Relaxed) as f64 / 1e3 / LOOK_WHOLE[0].load(Relaxed).max(1) as f64,
++            LOOK_WHOLE[2].load(Relaxed) as f64 / 1e3,
++        );
++    }
+     // (Fox F, `VICTORY_POOL_CLASSES`) Texture blocks by size class.
+     #[cfg(feature = "diagnostics")]
+     if crate::pool::classes().is_some() {
+@@ -3878,6 +4732,8 @@ fn hand_out_resource(
+             gone_by: std::sync::atomic::AtomicU8::new(0),
+             dead: std::sync::atomic::AtomicBool::new(false),
+             reused_at: std::sync::atomic::AtomicU64::new(0),
++            gone_at: std::sync::atomic::AtomicU32::new(0),
++            again: std::sync::atomic::AtomicU32::new(0),
+         },
+     });
+     // The host copy waits for the texture's first use ([`Hosted`]).
+@@ -3916,6 +4772,8 @@ impl Drop for Resource {
+             let address = std::ptr::from_ref::<Resource>(self) as usize;
+             crate::texback::released(address);
+             textures().remove(&address);
++            // (M1) Out of the room rule's list too, under its lock (a slice reads only what it finds there).
++            live_forget(address);
+             if !fills(&self.desc) {
+                 let mut targets = TARGETS_AT.lock().unwrap_or_else(|e| e.into_inner());
+                 let at = self.data() as u64;
